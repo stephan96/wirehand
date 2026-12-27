@@ -112,7 +112,7 @@ def _prune_daily(stop: threading.Event) -> None:
 
 # Also the start of the description: Open WebUI shows that on mouse-over in the
 # chat's tool selection, so users see which version they are talking to.
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 
 app = FastAPI(
     title="wirehand",
