@@ -3,15 +3,14 @@
 """Audit log, pending-change store and configuration snapshots.
 
 Audit: append-only JSONL at $WIREHAND_DATA/audit.jsonl. Never contains credentials.
-Pending changes: in-memory, TTL-bound, plus an on-disk snapshot so rollback
-survives a container restart.
+Pending changes: in-memory, TTL-bound.
 Snapshots: $WIREHAND_DATA/snapshots/<device>/<YYYYmmdd-HHMMSS>.txt, the
-configuration BEFORE a staged change. What became of that change is not stored
-next to the file; snapshot_index() derives it from the audit log."""
+configuration right BEFORE a change was applied, or on demand (create_snapshot).
+What a snapshot belongs to is not stored next to the file; snapshot_index()
+derives it from the audit log."""
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import secrets
@@ -79,9 +78,9 @@ def _audit_rows(device: str) -> list[dict]:
 @dataclass
 class SnapshotInfo:
     """A snapshot and the change it was taken for. The snapshot is the
-    configuration BEFORE that change."""
+    configuration BEFORE that change; one from create_snapshot has no change."""
     name: str
-    trigger: str | None = None     # propose_change | rollback_staged | None (no audit entry)
+    trigger: str | None = None     # propose_change | rollback_staged | create_snapshot | None (no audit entry)
     code: str | None = None
     mode: str | None = None        # config | exec | rollback
     reason: str = ""
@@ -95,10 +94,14 @@ class SnapshotInfo:
         return self.status.startswith("applied")
 
     @property
+    def on_demand(self) -> bool:
+        return self.trigger == "create_snapshot"
+
+    @property
     def protected(self) -> bool:
-        """Never removed by the cleanup: the change may still be applied, or may
-        have been applied without wirehand knowing."""
-        return self.status.startswith("pending") or self.status == "outcome unknown"
+        """Never removed by the cleanup: the change may have been applied without
+        wirehand knowing."""
+        return self.status == "outcome unknown"
 
     @property
     def unapplied(self) -> bool:
@@ -109,34 +112,51 @@ def _code(value) -> str:
     return str(value or "").strip().upper()
 
 
-def snapshot_index(device: str, pending: dict[str, float] | None = None) -> dict[str, SnapshotInfo]:
+def snapshot_index(device: str) -> dict[str, SnapshotInfo]:
     """Snapshot name -> what became of the change it was taken for.
 
     Reads the WHOLE audit log once (read_audit(n) would lose old snapshots).
-    `pending` maps the codes still staged to their seconds left (ChangeStore.remaining()).
-    Files on disk that no staging event names are included as 'no audit entry'.
+    Which change a snapshot belongs to: confirm_change logs 'snapshot_saved' with
+    the change's code before it sends anything. Until 0.6.x the snapshot was taken
+    at staging and the staging event itself named it - those are still read.
+    Files on disk that no event names are included as 'no audit entry'.
 
     The status is the strongest outcome of the change's code, because a wrong
     approval (confirm_denied) does not discard the staged change:
-      applied > applied partially > outcome unknown > pending > incomplete / failed /
-      rejected > denied > expired
+      applied > applied partially > outcome unknown > incomplete / failed / rejected >
+      denied > expired
+    'snapshot_saved' without any outcome is 'outcome unknown': the change is being
+    applied right now, or wirehand was stopped while it was. 'denied' and 'expired'
+    therefore only occur for snapshots from before 0.7.0.
     A rejected line (confirm_rejected) leaves nothing behind - except on a platform
     without a candidate (state 'partial'), where the lines before it are active:
     that counts as applied, so its snapshot is the rollback base.
     """
-    pending = pending or {}
     staged: dict[str, dict] = {}            # snapshot name -> staging event
+    by_code: dict[str, dict] = {}           # code -> staging event
+    at_confirm: set[str] = set()            # snapshots taken by confirm_change
+    index: dict[str, SnapshotInfo] = {}
     events: dict[str, list[tuple[int, dict]]] = {}
     for seq, rec in enumerate(_audit_rows(device)):
         ev = rec.get("event")
+        # Match on the file name, not the path: robust against a moved WIREHAND_DATA.
+        name = Path(str(rec.get("snapshot") or "")).stem
         if ev in ("propose_change", "rollback_staged"):
-            if rec.get("snapshot"):
-                # Match on the file name, not the path: robust against a moved WIREHAND_DATA.
-                staged[Path(str(rec["snapshot"])).stem] = rec
+            by_code[_code(rec.get("code"))] = rec
+            if name:
+                staged[name] = rec
+        elif ev == "snapshot_saved":
+            if name:
+                at_confirm.add(name)
+                staged[name] = by_code.get(_code(rec.get("code"))) or {
+                    **rec, "event": "rollback_staged" if rec.get("mode") == "rollback" else "propose_change"}
+        elif ev == "create_snapshot":
+            if name:
+                index[name] = SnapshotInfo(name=name, trigger=ev, reason=rec.get("reason") or "",
+                                           status="on demand", staged_ts=rec.get("ts"))
         elif rec.get("code"):
             events.setdefault(_code(rec["code"]), []).append((seq, rec))
 
-    index: dict[str, SnapshotInfo] = {}
     for name, rec in staged.items():
         code = _code(rec.get("code")) or None
         ev = rec["event"]
@@ -159,14 +179,14 @@ def snapshot_index(device: str, pending: dict[str, float] | None = None) -> dict
         elif names & {"confirm_unknown", "confirm_timeout"} or any(
                 r.get("event") == "confirm_rejected" and r.get("state") == "unverified" for _, r in seen):
             info.status = "outcome unknown"
-        elif code in pending:
-            info.status = f"pending ({max(1, math.ceil(pending[code] / 60))} min left)"
         elif "confirm_incomplete" in names:
             info.status = "incomplete"
         elif names & {"confirm_change_error", "auth_failed"}:
             info.status = "failed"          # nothing reached the device
         elif "confirm_rejected" in names:
             info.status = "rejected"        # stopped at a rejected line, nothing left behind
+        elif name in at_confirm:
+            info.status = "outcome unknown"
         elif "confirm_denied" in names:
             info.status = "denied"
         else:
@@ -242,8 +262,8 @@ class PendingChange:
     code: str
     device: str
     lines: list[str]
-    snapshot_path: str
-    mode: str = "config"          # config = config-view change | exec = user-view maintenance
+    mode: str = "config"          # config = config-view change | exec = user-view maintenance | rollback
+    snapshot_path: str = ""       # set by confirm_change, right before the change is applied
     created: float = field(default_factory=time.time)
     diff: str = ""
 
@@ -258,14 +278,31 @@ class ChangeStore:
         self._lock = threading.Lock()
         self._files = threading.RLock()     # snapshot files: saving and cleanup must not interleave
 
-    def save_snapshot(self, device: str, content: str) -> Path:
+    def save_snapshot(self, device: str, content: str, event: str, **fields) -> Path:
+        """Save a snapshot, log `event` with its path and `fields`, then clean up.
+        In that order: the audit entry is what says which change the file belongs
+        to, and the cleanup decides by it."""
         with self._files:
             d = SNAP_DIR / device
             d.mkdir(parents=True, exist_ok=True)
-            p = d / (time.strftime(SNAP_TIME_FORMAT) + ".txt")
-            p.write_text(content)
-            self.prune(device)
+            while True:
+                p = d / (time.strftime(SNAP_TIME_FORMAT) + ".txt")
+                try:
+                    with p.open("x") as fh:
+                        fh.write(content)
+                    break
+                except FileExistsError:      # two in one second: never overwrite a snapshot
+                    time.sleep(0.05)
+            audit(event, device, snapshot=str(p), **fields)
+            self.prune(device, keep=p.stem)
             return p
+
+    def discard_snapshot(self, device: str, path: Path) -> None:
+        """Remove a snapshot whose change was not sent after all."""
+        with self._files:
+            path.unlink(missing_ok=True)
+            audit("snapshot_pruned", device, snapshot=str(path), reason="not_sent")
+            self._remove_empty_dir(device)
 
     def list_snapshots(self, device: str) -> list[Path]:
         """Snapshot files of one device, newest first."""
@@ -292,12 +329,13 @@ class ChangeStore:
             raise ValueError(f"invalid snapshot name '{name}'")
         return p if p.is_file() else None
 
-    def prune(self, device: str | None = None) -> list[tuple[str, str, str]]:
+    def prune(self, device: str | None = None, keep: str = "") -> list[tuple[str, str, str]]:
         """Apply the retention rules to one device's snapshots, or to every
         device's. Returns (device, name, reason) for each file removed.
 
         Never removed: the rollback base (snapshot of the last applied config
-        change), and snapshots whose change is pending or has an unknown outcome.
+        change), snapshots whose change has an unknown outcome, and `keep` (the
+        one just saved).
         Of the rest, in this order:
           1. unapplied_age  not applied and older than SNAPSHOT_UNAPPLIED_DAYS
           2. max_age        older than SNAPSHOT_MAX_AGE_DAYS
@@ -311,17 +349,17 @@ class ChangeStore:
                 devices = sorted(p.name for p in SNAP_DIR.iterdir() if p.is_dir()) if SNAP_DIR.is_dir() else []
             removed = []
             for dev in devices:
-                removed += self._prune_device(dev)
+                removed += self._prune_device(dev, keep)
             return removed
 
-    def _prune_device(self, device: str) -> list[tuple[str, str, str]]:
+    def _prune_device(self, device: str, just_saved: str = "") -> list[tuple[str, str, str]]:
         files = self.list_snapshots(device)          # newest first
         if not files:
             self._remove_empty_dir(device)
             return []
-        index = self.index(device)
+        index = snapshot_index(device)
         base = last_applied(device, index=index)
-        keep = {n for n, i in index.items() if i.protected} | ({base.name} if base else set())
+        keep = {n for n, i in index.items() if i.protected} | {just_saved} | ({base.name} if base else set())
         now = time.time()
         doomed: dict[str, str] = {}
         for p in files:
@@ -360,18 +398,9 @@ class ChangeStore:
         except OSError:
             pass
 
-    def remaining(self) -> dict[str, float]:
-        """Staged change ID -> seconds until it expires."""
-        with self._lock:
-            self._purge()
-            return {k: CHANGE_TTL - (time.time() - v.created) for k, v in self._pending.items()}
-
-    def index(self, device: str) -> dict[str, SnapshotInfo]:
-        return snapshot_index(device, self.remaining())
-
-    def create(self, device: str, lines: list[str], snapshot_path: Path | None, diff: str, mode: str = "config") -> PendingChange:
+    def create(self, device: str, lines: list[str], diff: str, mode: str = "config") -> PendingChange:
         code = secrets.token_hex(3).upper()  # 6 hex chars: easy to read back in chat
-        pc = PendingChange(code=code, device=device, lines=lines, snapshot_path=str(snapshot_path or ""), diff=diff, mode=mode)
+        pc = PendingChange(code=code, device=device, lines=lines, diff=diff, mode=mode)
         with self._lock:
             self._purge()
             self._pending[code] = pc

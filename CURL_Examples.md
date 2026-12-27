@@ -191,9 +191,21 @@ Platforms without a native rollback (IOS/NX-OS/EOS/VRP5/FortiGate) touch nothing
 return the snapshot from before the last **applied** change for a manual corrective change -
 no code involved. Linux has no snapshots; undo a change there with a corrective change.
 
-## 7. list_snapshots / get_snapshot - configuration before a change
+## 7. create_snapshot / list_snapshots / get_snapshot - saved configurations
+
+`confirm_change` saves the configuration before every change; `create_snapshot` saves it on
+demand and changes nothing on the device.
 
 ```bash
+curl -s -H "$AUTH" --get -X POST \
+  --data-urlencode "device=xrd-test-xrd1" \
+  --data-urlencode "reason=baseline before maintenance" \
+  $WH/create_snapshot
+# Snapshot 20261015-193011 of xrd-test-xrd1 saved (14.1k). Nothing was changed on the device.
+
+# Linux has no configuration to snapshot -> 400
+curl -s -i -H "$AUTH" -X POST "$WH/create_snapshot?device=ubuntu2" | head -1
+
 curl -s -H "$AUTH" "$WH/list_snapshots?device=xrd-test-xrd1"
 # NAME              SIZE    TRIGGER          CHANGE  STATUS   REASON
 # 20261015-201502   14.2k   propose_change   65C02D  applied  OSPF cost on Gi0/0/0/1

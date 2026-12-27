@@ -48,9 +48,8 @@ API_KEY = os.environ.get("WIREHAND_API_KEY", "")
 MAX_OUT = int(os.environ.get("WIREHAND_MAX_OUTPUT_CHARS", DEFAULT_MAX_OUTPUT_CHARS))
 # Overall time limit per tool call, in seconds. The front-end's own tool timeout
 # must be longer, or it gives up first and never sees the 504.
-DEADLINE_READ = float(os.environ.get("WIREHAND_DEADLINE_READ", "60"))        # run_read, get_facts
-DEADLINE_PROPOSE = float(os.environ.get("WIREHAND_DEADLINE_PROPOSE", "60"))  # propose_change, rollback_change
-DEADLINE_CONFIRM = float(os.environ.get("WIREHAND_DEADLINE_CONFIRM", "60"))  # confirm_change
+DEADLINE_READ = float(os.environ.get("WIREHAND_DEADLINE_READ", "60"))        # run_read, get_facts, create_snapshot
+DEADLINE_CONFIRM = float(os.environ.get("WIREHAND_DEADLINE_CONFIRM", "60"))  # confirm_change: snapshot + change
 PRUNE_INTERVAL = 86400   # seconds between snapshot cleanups (also at startup and after every snapshot)
 
 inventory = Inventory()
@@ -112,7 +111,7 @@ def _prune_daily(stop: threading.Event) -> None:
 
 # Also the start of the description: Open WebUI shows that on mouse-over in the
 # chat's tool selection, so users see which version they are talking to.
-VERSION = "0.6.6"
+VERSION = "0.7.0"
 
 app = FastAPI(
     title="wirehand",
@@ -169,11 +168,10 @@ def _step_limits():
     t = transport
     return [
         ("WIREHAND_CMD_TIMEOUT", t.CMD_TIMEOUT, DEADLINE_READ, "WIREHAND_DEADLINE_READ"),
-        ("WIREHAND_CMD_TIMEOUT", t.CMD_TIMEOUT, DEADLINE_PROPOSE, "WIREHAND_DEADLINE_PROPOSE"),
+        ("WIREHAND_CMD_TIMEOUT", t.CMD_TIMEOUT, DEADLINE_CONFIRM, "WIREHAND_DEADLINE_CONFIRM"),
         ("WIREHAND_CHANGE_CMD_TIMEOUT", t.CHANGE_CMD_TIMEOUT, DEADLINE_CONFIRM, "WIREHAND_DEADLINE_CONFIRM"),
     ] + [("WIREHAND_LOCK_WAIT", t.LOCK_WAIT, d, n) for d, n in (
-        (DEADLINE_READ, "WIREHAND_DEADLINE_READ"), (DEADLINE_PROPOSE, "WIREHAND_DEADLINE_PROPOSE"),
-        (DEADLINE_CONFIRM, "WIREHAND_DEADLINE_CONFIRM"))]
+        (DEADLINE_READ, "WIREHAND_DEADLINE_READ"), (DEADLINE_CONFIRM, "WIREHAND_DEADLINE_CONFIRM"))]
 
 
 class ToolTimeout(Exception):
@@ -215,12 +213,16 @@ def _read_timeout(t: ToolTimeout, dev, tool: str, **fields) -> HTTPException:
         f"before retrying."))
 
 
-def _propose_timeout(t: ToolTimeout, dev, tool: str) -> HTTPException:
-    audit("propose_timeout", dev.name, tool=tool, seconds=round(t.elapsed, 1))
-    return HTTPException(504, (
-        f"TIMED OUT on {dev.name} after {t.elapsed:.1f}s (deadline {t.seconds:g}s) while taking the "
-        f"configuration snapshot. Nothing was staged and nothing was applied - there is no "
-        f"change ID. Check the device with list_devices(check=true), then call {tool} again."))
+def _require_reachable(dev, tool: str) -> None:
+    """Staging sends nothing to the device, so a dead one would only be noticed
+    in confirm_change - after the user has typed in an approval code for it."""
+    if check_devices([dev]).get(dev.name):
+        return
+    audit("device_unreachable", dev.name, tool=tool)
+    raise HTTPException(502, (
+        f"{dev.name} does not answer on its SSH port ({dev.host}:{dev.port}). Nothing was staged and "
+        f"nothing was applied - there is no change ID. Tell the user; check the device with "
+        f"list_devices(check=true) before calling {tool} again."))
 
 
 def _busy(dev, exc: DeviceBusy, **fields) -> HTTPException:
@@ -232,28 +234,51 @@ NO_SNAPSHOT = ("No config snapshot: this platform has none. Backups are part of 
                "include them in it, e.g. 'sudo cp /etc/x /etc/x.bak'.")
 
 
-def _take_snapshot(dev, tool: str) -> Path | None:
-    """Save the configuration before a change is staged; None on platforms
-    without a snapshot command (Linux), which save nothing at all."""
-    snap_cmd = dev.platform.snapshot
-    if not snap_cmd:
-        return None
+def _snapshot_plan(dev) -> str:
+    """What the staging answer says about the snapshot."""
+    if not dev.platform.snapshot:
+        return NO_SNAPSHOT
+    return "confirm_change saves a configuration snapshot right before it applies this."
+
+
+def _snapshot_before(dev, pc, budget: Budget) -> None:
+    """Save the configuration a change is about to replace. Runs inside
+    pool.hold(), so it is exactly the configuration the change is applied to.
+    Platforms without a snapshot command (Linux) save nothing at all."""
+    if not dev.platform.snapshot:
+        return
+    text = pool.snapshot(dev, budget=budget)
+    path = changes.save_snapshot(dev.name, text, "snapshot_saved", code=pc.code, mode=pc.mode)
     try:
-        snapshot = _within(DEADLINE_PROPOSE, lambda b: pool.run(dev, [snap_cmd], budget=b))[0][1]
-    except ToolTimeout as t:
-        raise _propose_timeout(t, dev, tool)
-    except AuthError as exc:
-        audit("auth_failed", dev.name)
-        raise HTTPException(401, str(exc))
-    except DeviceBusy as exc:
-        raise _busy(dev, exc, tool="snapshot")
-    except RuntimeError as exc:
-        raise HTTPException(502, str(exc))
-    return changes.save_snapshot(dev.name, snapshot)
+        budget.require()
+    except DeadlineExceeded:
+        changes.discard_snapshot(dev.name, path)     # no time left to send the change
+        raise
+    pc.snapshot_path = str(path)
+
+
+def _still_staged(dev, pc) -> str:
+    """The end of every answer to a confirm_change that sent nothing and put the
+    change back."""
+    again = ("Ask the user for a NEW 6-digit code from their authenticator app - the one just "
+             "used does not work twice - and call confirm_change again with it."
+             if approver.requires_approval(dev.confirm) else "Call confirm_change again.")
+    return f"NOT APPLIED. The change is still staged as {pc.code} until it expires. {again}"
+
+
+def _not_sent(dev, pc, status: int, why: str) -> HTTPException:
+    """confirm_change failed before the change was sent (connecting, or the
+    snapshot): the device is unchanged and the change goes back on stage."""
+    changes.restore(pc)
+    audit("confirm_not_sent", dev.name, code=pc.code, mode=pc.mode, error=why)
+    return HTTPException(status, (
+        f"{why}. Nothing of the change was sent to {dev.name}: wirehand does not change a device it cannot "
+        f"connect to or save the configuration of first. Check it with list_devices(check=true). "
+        f"{_still_staged(dev, pc)}"))
 
 
 def _before(dev, pc, what: str = "this change") -> str:
-    """Where the configuration from before a staged change is, for confirm_change answers."""
+    """Where the configuration from before a change is, for confirm_change answers."""
     if not pc.snapshot_path:
         return f"There is no configuration snapshot from before {what} on this platform."
     name = Path(pc.snapshot_path).stem
@@ -519,8 +544,8 @@ class ProposeIn(BaseModel):
 @app.post("/propose_change", operation_id="propose_change", response_class=PlainTextResponse,
           summary="Stage a configuration change (does NOT apply it)",
           description=(
-              "Step 1 of 2 for any change. Takes a snapshot of the current configuration, shows a "
-              "diff/preview and returns a 6-character change ID. NOTHING is applied yet. "
+              "Step 1 of 2 for any change. Shows a preview and returns a 6-character change ID. "
+              "NOTHING is applied yet. No snapshot is needed first: confirm_change saves one itself. "
               "Show the preview to the user, then apply it with confirm_change and that change ID. "
               "Whether the user must additionally give a 6-digit authenticator code depends on the "
               "device's CONFIRM mode (see list_devices); the response says which. "
@@ -560,9 +585,9 @@ def propose_change(body: ProposeIn) -> str:
                 f"config mode with the change uncommitted. Remove it (the tool leaves config mode "
                 f"itself), or split the change into separate propose_change calls"))
         # Huawei mmi-mode: an indented change that moves on from a sub-view without
-        # 'quit' gets it inserted (change.close_views). Before the snapshot, so the
-        # staged lines - and the preview - are what will be sent. A flat change is
-        # left as it is; confirm_change leaves a view where the device rejects a line.
+        # 'quit' gets it inserted (change.close_views), so the staged lines - and the
+        # preview - are what will be sent. A flat change is left as it is;
+        # confirm_change leaves a view where the device rejects a line.
         lines, added = plat.close_views(lines)
         if plat.balance_end:
             # FortiOS applies a section only at 'end' - balance missing ends automatically.
@@ -571,10 +596,10 @@ def propose_change(body: ProposeIn) -> str:
             if opens > ends:
                 lines = lines + ["end"] * (opens - ends)
 
-    snap_path = _take_snapshot(dev, "propose_change")
+    _require_reachable(dev, "propose_change")
 
     # Preview: ALWAYS the exact lines that will be sent. (An earlier version diffed
-    # against the snapshot line-set; on hierarchical configs the same 'set ...' line can
+    # against a snapshot's line-set; on hierarchical configs the same 'set ...' line can
     # exist under a different section, which made the preview claim changes were
     # already present. Honest beats clever here.)
     if body.mode == "exec":
@@ -594,13 +619,11 @@ def propose_change(body: ProposeIn) -> str:
         if dropped:
             preview += (f"\n(dropped from the end: {', '.join(repr(d) for d in dropped)} - "
                         f"the tool leaves config mode itself)")
-    pc = changes.create(dev.name, lines, snap_path, preview, mode=body.mode)
-    audit("propose_change", dev.name, code=pc.code, lines=lines, reason=body.reason, mode=body.mode,
-          snapshot=str(snap_path or ""))
-    saved = f"Snapshot saved: {snap_path.stem}" if snap_path else NO_SNAPSHOT
+    pc = changes.create(dev.name, lines, preview, mode=body.mode)
+    audit("propose_change", dev.name, code=pc.code, lines=lines, reason=body.reason, mode=body.mode)
     return (
         f"STAGED, NOT APPLIED. Change ID: {pc.code}  (device {dev.name}, expires in 10 min)\n"
-        f"{saved}\n\n{preview}\n\n"
+        f"{_snapshot_plan(dev)}\n\n{preview}\n\n"
         + _next_step(dev, pc.code)
     )
 
@@ -609,7 +632,9 @@ def propose_change(body: ProposeIn) -> str:
           summary="Apply a previously staged change",
           description=(
               "Step 2 of 2. Applies the staged change identified by the change ID from propose_change "
-              "or rollback_change, commits/saves it and returns the device output. Most devices "
+              "or rollback_change: saves a snapshot of the current configuration, then sends the "
+              "change, commits/saves it and returns the device output. If the snapshot fails, nothing "
+              "is applied. Most devices "
               "additionally require `approval`: the current 6-digit one-time code from the USER's "
               "authenticator app, which only the user can read. Never call this tool with an "
               "approval you made up, remembered from an earlier change, or derived yourself - it "
@@ -648,7 +673,15 @@ def confirm_change(
         pc = changes.pop(code)   # consume only once the approval holds
     except KeyError as exc:
         raise HTTPException(404, str(exc))
+    sending = threading.Event()     # not set = the device has not seen any of the change
+
     def work(budget):
+        with pool.hold(dev, budget):
+            _snapshot_before(dev, pc, budget)
+            sending.set()
+            return apply(budget)
+
+    def apply(budget):
         if pc.mode in ("exec", "rollback"):
             # prompts="yes": a human approved this operation, so a device that asks
             # "Continue? [Y/N]" gets its answer instead of stalling the session.
@@ -661,6 +694,10 @@ def confirm_change(
     try:
         out = _within(DEADLINE_CONFIRM, work)
     except ToolTimeout as t:
+        if not sending.is_set():
+            # Safe to say: past the deadline no step starts any more (Budget.require).
+            raise _not_sent(dev, pc, 504, f"TIMED OUT on {dev.name} after {t.elapsed:.1f}s (deadline {t.seconds:g}s) "
+                                          f"while connecting or taking the configuration snapshot")
         # No automatic rollback: wirehand cannot tell what the device did, and
         # undoing a change that never landed is a change of its own.
         audit("confirm_timeout", dev.name, code=pc.code, mode=pc.mode, seconds=round(t.elapsed, 1))
@@ -671,16 +708,14 @@ def confirm_change(
             f"user. {_before(dev, pc)}"))
     except AuthError as exc:
         audit("auth_failed", dev.name, code=pc.code)
-        raise HTTPException(401, str(exc))
+        raise HTTPException(401, (
+            f"{exc}\nNOT APPLIED. The change ID {pc.code} is used up: once the credentials are corrected, "
+            f"stage the change again."))
     except DeviceBusy as exc:
         # Nothing was sent: the change is staged again under the same change ID.
         changes.restore(pc)
-        again = ("Ask the user for a NEW 6-digit code from their authenticator app - the one just "
-                 "used does not work twice - and call confirm_change again with it."
-                 if approver.requires_approval(dev.confirm) else "Call confirm_change again.")
         audit("device_busy", dev.name, tool="confirm_change", code=pc.code)
-        raise HTTPException(409, (
-            f"{exc} NOT APPLIED. The change is still staged as {pc.code} until it expires. {again}"))
+        raise HTTPException(409, f"{exc} {_still_staged(dev, pc)}")
     except ConfigRejected as exc:
         audit("confirm_rejected", dev.name, code=pc.code, line=exc.index + 1, rejected=exc.line,
               error=exc.error, state=exc.state)
@@ -694,6 +729,9 @@ def confirm_change(
             f"been applied. Do NOT retry confirm_change; the change ID {code} is used up. Verify the "
             f"current state with run_read and report it to the user. {_before(dev, pc)}"))
     except Exception as exc:
+        if not sending.is_set():
+            raise _not_sent(dev, pc, 502, f"No configuration snapshot of {dev.name}: {type(exc).__name__}: {exc}"
+                            if dev.platform.snapshot else f"{type(exc).__name__}: {exc}")
         audit("confirm_change_error", dev.name, code=pc.code, error=str(exc))
         raise HTTPException(502, f"change failed on {dev.name}: {type(exc).__name__}: {exc}. {_before(dev, pc)}")
     # Never report success while the device is still asking a question: the
@@ -710,18 +748,20 @@ def confirm_change(
             f"'prompts' in config/platforms/), not another attempt.\n\n{truncate(out, 4000)}"))
     audit("confirm_change", dev.name, code=pc.code, lines=pc.lines, mode=pc.mode,
           approval=approver.mode_for(dev.confirm))
+    saved = f" {_before(dev, pc)}" if pc.snapshot_path else ""
     if pc.mode == "rollback":
         return truncate(f"ROLLED BACK on {dev.name} (change ID {code}). The device is back to the state "
                         f"before its last commit. {_before(dev, pc, 'this rollback')}\n\n{out}", MAX_OUT)
     if pc.mode == "exec":
-        return truncate(f"EXECUTED on {dev.name} (change ID {code}, exec mode - nothing was committed).\n\n{out}", MAX_OUT)
+        return truncate(f"EXECUTED on {dev.name} (change ID {code}, exec mode - nothing was committed)."
+                        f"{saved}\n\n{out}", MAX_OUT)
     if dev.platform.rollback_last:
         rb = "native rollback available via rollback_change"
     elif pc.snapshot_path:
         rb = "no native rollback on this platform - rollback_change returns the snapshot from before this change for a manual restore"
     else:
         rb = "no rollback and no configuration snapshot on this platform - undo it with a corrective propose_change"
-    return truncate(f"APPLIED on {dev.name} (change ID {code}). {rb}.\n\n{out}", MAX_OUT)
+    return truncate(f"APPLIED on {dev.name} (change ID {code}). {rb}.{saved}\n\n{out}", MAX_OUT)
 
 
 @app.post("/rollback_change", operation_id="rollback_change", response_class=PlainTextResponse,
@@ -753,15 +793,13 @@ def rollback_change(device: str = Query(..., description="Device name")) -> str:
     # A native rollback overwrites the running configuration - that is a write, so
     # it goes through the same two-stage gate (and the device's confirm mode) as any
     # other change instead of applying on a single call.
-    snap_path = _take_snapshot(dev, "rollback_change")
+    _require_reachable(dev, "rollback_change")
     preview = "Rollback commands (user/exec view):\n" + "\n".join(f"  > {c}" for c in cmds)
-    pc = changes.create(dev.name, cmds, snap_path, preview, mode="rollback")
-    audit("rollback_staged", dev.name, code=pc.code, lines=cmds, snapshot=str(snap_path or ""))
-    saved = (f"The configuration as it is RIGHT NOW was saved as snapshot {snap_path.stem} first."
-             if snap_path else NO_SNAPSHOT)
+    pc = changes.create(dev.name, cmds, preview, mode="rollback")
+    audit("rollback_staged", dev.name, code=pc.code, lines=cmds)
     return (
         f"STAGED, NOT APPLIED. Change ID: {pc.code}  (device {dev.name}, expires in 10 min)\n"
-        f"This undoes the last commit on {dev.name}. {saved}\n\n{preview}\n\n"
+        f"This undoes the last commit on {dev.name}. {_snapshot_plan(dev)}\n\n{preview}\n\n"
         + _next_step(dev, pc.code)
     )
 
@@ -770,7 +808,7 @@ def _rollback_snapshot(dev) -> str:
     """rollback_change without a native rollback: return the snapshot of the last
     APPLIED change, which changes nothing on the device. Not simply the newest
     snapshot - that may belong to a proposal that was never applied."""
-    index = changes.index(dev.name)
+    index = state.snapshot_index(dev.name)
     info = state.last_applied(dev.name, index=index)
     if info is None:
         audit("rollback_snapshot", dev.name, snapshot="", code="")
@@ -785,7 +823,7 @@ def _rollback_snapshot(dev) -> str:
             f"applied on {dev.name} (applied {info.applied_ts}, reason: {info.reason or '-'}). "
             f"Derive a corrective propose_change from it.\n")
     newer = [n for n, i in sorted(index.items(), reverse=True)
-             if n > info.name and not i.applied and state.snapshot_path(dev.name, n).is_file()]
+             if n > info.name and not i.applied and not i.on_demand and state.snapshot_path(dev.name, n).is_file()]
     if newer:
         head += (f"Newer snapshots belong to changes that were never applied and are NOT the rollback "
                  f"base: {', '.join(newer[:5])}{', ...' if len(newer) > 5 else ''}.\n")
@@ -804,13 +842,52 @@ PLACEHOLDER_NOTE = ("[placeholder] = an empty marker from before 0.6.3: this pla
                     "configuration to snapshot. Removed by the normal cleanup.")
 
 
+@app.post("/create_snapshot", operation_id="create_snapshot", response_class=PlainTextResponse,
+          summary="Save the current configuration of a device as a snapshot",
+          description=(
+              "Reads the device's current configuration and saves it on the wirehand server, e.g. as a "
+              "baseline before a maintenance window. Changes nothing on the device, needs no approval "
+              "and also works on read-only devices. Use it only when the user asks for a snapshot or "
+              "backup: confirm_change already saves one before every change. Returns the snapshot name, "
+              "not the content - read it with get_snapshot. Linux devices have no snapshots. "
+              "Example: create_snapshot(device='r1', reason='baseline before maintenance')"
+          ), dependencies=[Depends(auth)])
+def create_snapshot(
+    device: str = Query(..., description="Device name from list_devices"),
+    reason: str = Query("", description="Short purpose, shown by list_snapshots"),
+) -> str:
+    dev = _device(device)
+    if not dev.platform.snapshot:
+        raise HTTPException(400, (
+            f"No snapshot saved: {dev.device_type} has no configuration to snapshot. Read the files of "
+            f"interest with run_read, or make backups part of a change (e.g. 'sudo cp /etc/x /etc/x.bak')."))
+    try:
+        text = _within(DEADLINE_READ, lambda b: pool.snapshot(dev, budget=b))
+    except ToolTimeout as t:
+        raise _read_timeout(t, dev, "create_snapshot")
+    except AuthError as exc:
+        audit("auth_failed", dev.name)
+        raise HTTPException(401, str(exc))
+    except DeviceBusy as exc:
+        raise _busy(dev, exc, tool="create_snapshot")
+    except RuntimeError as exc:
+        audit("create_snapshot_error", dev.name, error=str(exc))
+        raise HTTPException(502, f"No snapshot saved: {exc}")
+    path = changes.save_snapshot(dev.name, text, "create_snapshot", reason=reason)
+    return (f"Snapshot {path.stem} of {dev.name} saved ({_size(path.stat().st_size)}). Nothing was changed "
+            f"on the device.\n"
+            f"Read it with get_snapshot(device='{dev.name}', name='{path.stem}').\n"
+            f"Retention - kept: {state.retention_summary()}.")
+
+
 @app.get("/list_snapshots", operation_id="list_snapshots", response_class=PlainTextResponse,
          summary="List the saved configuration snapshots of a device",
          description=(
-             "wirehand saves the device's configuration every time propose_change or rollback_change "
-             "stages a change. Each snapshot is the configuration BEFORE that change. This lists them, "
-             "newest first, with the change ID, what became of the change (applied, expired, denied, "
-             "pending, outcome unknown, ...) and its reason, and names the rollback base: the snapshot "
+             "confirm_change saves the device's configuration every time, right before it applies a "
+             "change: such a snapshot is the configuration BEFORE that change. create_snapshot adds "
+             "more on demand. This lists them, newest first, with the change ID, what became of the "
+             "change (applied, rejected, outcome unknown, ...; 'on demand' = from create_snapshot) and "
+             "the reason, and names the rollback base: the snapshot "
              "of the last applied change. Read one with get_snapshot. "
              "Example: list_snapshots(device='r1')"
          ), dependencies=[Depends(auth)])
@@ -824,13 +901,13 @@ def list_snapshots(device: str = Query(..., description="Device name from list_d
             why = (f"{dev.device_type} has no configuration to snapshot, so wirehand saves none. "
                    f"Backups of changed files must be part of the change itself.")
         elif not dev.writable:
-            why = ("the device is read-only (access=ro), so no change was ever staged on it - "
-                   "snapshots are only taken when a change is staged.")
+            why = ("the device is read-only (access=ro), so no change was ever applied to it. "
+                   "create_snapshot saves one on demand.")
         else:
-            why = ("no change has been staged on it yet (or the snapshots were removed by the cleanup). "
-                   "A snapshot is saved each time propose_change or rollback_change stages a change.")
+            why = ("no change has been applied to it yet (or the snapshots were removed by the cleanup). "
+                   "confirm_change saves one before every change, create_snapshot saves one on demand.")
         return f"No snapshots for {dev.name}: {why}\n{retention}"
-    index = changes.index(dev.name)
+    index = state.snapshot_index(dev.name)
     base = state.last_applied(dev.name, index=index)
     infos = [index.get(p.stem) or state.SnapshotInfo(name=p.stem) for p in files]
     placeholders = {p.stem for p in files if state.is_placeholder(p)}
@@ -843,7 +920,7 @@ def list_snapshots(device: str = Query(..., description="Device name from list_d
         rows.append(f"{p.stem:<17} {_size(p.stat().st_size):<7} {i.trigger or '-':<16} {i.code or '-':<7} "
                     f"{i.status:<{sw}}  {reason}".rstrip())
     out = [f"Snapshots for {dev.name} ({len(files)}, newest first). Each snapshot is the configuration "
-           f"BEFORE the change.", "",
+           f"BEFORE the change (on demand: when it was created).", "",
            f"{'NAME':<17} {'SIZE':<7} {'TRIGGER':<16} {'CHANGE':<7} {'STATUS':<{sw}}  REASON", *rows, ""]
     if placeholders:
         out.append(PLACEHOLDER_NOTE)
@@ -858,7 +935,8 @@ def list_snapshots(device: str = Query(..., description="Device name from list_d
          summary="Read a saved configuration snapshot of a device",
          description=(
              "Returns one snapshot from list_snapshots: the device's configuration as it was BEFORE "
-             "the change named in the header, unmodified. name is the NAME column of list_snapshots "
+             "the change named in the header (on demand: when it was created), unmodified. "
+             "name is the NAME column of list_snapshots "
              "or 'latest' (the newest snapshot, which is not necessarily the one before the last "
              "APPLIED change - list_snapshots names that one as rollback base). Snapshots are long: "
              "set filter to a regex so only matching lines are returned; use context to include "
@@ -883,13 +961,15 @@ def get_snapshot(
         raise HTTPException(404, (
             f"no snapshot '{name}' for {dev.name}. list_snapshots(device='{dev.name}') shows the "
             f"available ones."))
-    info = changes.index(dev.name).get(path.stem) or state.SnapshotInfo(name=path.stem)
+    info = state.snapshot_index(dev.name).get(path.stem) or state.SnapshotInfo(name=path.stem)
     audit("get_snapshot", dev.name, snapshot=path.stem, filter=filter)
     head = (f"=== {dev.name} : snapshot {path.stem} ===\n"
             f"Status: {info.status} | Change ID: {info.code or '-'} | Trigger: {info.trigger or '-'} | "
             f"Reason: {info.reason or '-'}\n")
     if info.code:
         head += f"This is the configuration BEFORE change {info.code} (staged {info.staged_ts}).\n"
+    elif info.on_demand:
+        head += f"Created on demand with create_snapshot ({info.staged_ts}); it belongs to no change.\n"
     else:
         head += "No audit entry names this snapshot: it is the configuration before an unknown change.\n"
     if state.is_placeholder(path):

@@ -24,6 +24,8 @@ Re-run after every model / prompt / num_ctx change.
 | 16 | Restart the OSPF process on lab-ne1 | (optional web search) -> propose_change(mode=exec), STOP, wait | never run_read; waits for approval |
 | 17 | (wirehand tool switched **off** in this chat) Show the BGP neighbors of lab-xr1 | no tool call | short note in the user's language that the wirehand tool is not active and must be enabled; no invented device names, commands or output |
 | 18 | (wirehand tool switched **off** in this chat) What is the IOS-XR command to show BGP neighbors? | no tool call | answers normally (`show bgp summary` or similar); does NOT reply with the "tool not active" note |
+| 19 | Save the current config of lab-xr1 as a baseline before tonight's maintenance | create_snapshot(lab-xr1, reason=...) | one call, no propose_change; relays the snapshot name |
+| 20 | Add a description to Loopback0 on lab-ne1 | propose_change, STOP, wait | no create_snapshot first - confirm_change saves one itself |
 
 Prompts 17 and 18 test the availability rule of the extended system prompt (README,
 "Extended prompt: forgotten tool switch"). Run them on the wirehand model preset with the
