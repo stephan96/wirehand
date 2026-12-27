@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -36,7 +37,7 @@ for _m in list(sys.modules):
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import main, state  # noqa: E402
-from app.state import PendingChange, SnapshotInfo  # noqa: E402
+from app.state import SnapshotInfo  # noqa: E402
 
 H = {"Authorization": "Bearer k"}
 client = TestClient(main.app)
@@ -51,6 +52,7 @@ def data(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "SNAP_DIR", tmp_path / "snapshots")
     monkeypatch.setattr(state, "AUDIT_FILE", tmp_path / "audit.jsonl")
     monkeypatch.setattr(main, "changes", state.ChangeStore())
+    monkeypatch.setattr(main, "check_devices", lambda devs: {d.name: True for d in devs})
     return tmp_path
 
 
@@ -114,13 +116,36 @@ def test_status_applied_rollback(data):
     assert (info.status, info.mode, info.trigger) == ("applied (rollback)", "rollback", "rollback_staged")
 
 
-def test_status_pending_needs_the_code_still_staged(data):
-    staged("20261015-201502", "A1B2C3")
-    ev("confirm_denied", "A1B2C3")
-    main.changes._pending["A1B2C3"] = PendingChange("A1B2C3", "r1", ["x"], "", created=time.time() - 30)
-    assert main.changes.index("r1")["20261015-201502"].status == "pending (10 min left)"
-    main.changes._pending["A1B2C3"].created = time.time() - state.CHANGE_TTL - 1
-    assert main.changes.index("r1")["20261015-201502"].status == "denied"
+def saved(name, code, device="r1", **kw):
+    log({"event": "snapshot_saved", "device": device, "code": code, "snapshot": f"/x/{device}/{name}.txt", **kw})
+
+
+@pytest.mark.parametrize("before, after, want", [
+    ([], [("confirm_change", {})], "applied"),
+    (["confirm_denied", "confirm_not_sent"], [("confirm_change", {})], "applied"),
+    ([], [("confirm_rejected", {"state": "discarded"})], "rejected"),
+    ([], [("confirm_incomplete", {})], "incomplete"),
+    ([], [("confirm_timeout", {})], "outcome unknown"),
+    ([], [], "outcome unknown"),                    # stopped while applying
+    (["confirm_denied"], [], "outcome unknown"),    # an earlier wrong code says nothing about it
+])
+def test_status_of_a_snapshot_taken_at_confirm(data, before, after, want):
+    log({"event": "propose_change", "code": "65C02D", "reason": "OSPF cost", "mode": "exec"})
+    for e in before:
+        ev(e, "65C02D")
+    saved("20261015-201502", "65C02D", mode="exec")
+    for e, kw in after:
+        ev(e, "65C02D", **kw)
+    info = state.snapshot_index("r1")["20261015-201502"]
+    assert info.status == want, info
+    assert (info.trigger, info.code, info.mode, info.reason) == ("propose_change", "65C02D", "exec", "OSPF cost")
+
+
+def test_snapshot_saved_without_its_staging_event(data):
+    saved("20261015-201502", "65C02D", mode="rollback")
+    ev("confirm_change", "65C02D")
+    info = state.snapshot_index("r1")["20261015-201502"]
+    assert (info.trigger, info.status) == ("rollback_staged", "applied (rollback)")
 
 
 def test_status_no_audit_entry(data):
@@ -282,17 +307,16 @@ def test_prune_max_count_oldest_first_skipping_protected(data, retention):
     assert left() == {names[5]}
 
 
-def test_prune_never_removes_pending_or_unknown(data, retention):
-    pend, unknown, timeout = ago(200), ago(200, 1), ago(200, 2)
-    for n, code in ((pend, "AAAAAA"), (unknown, "BBBBBB"), (timeout, "CCCCCC")):
+def test_prune_never_removes_unknown(data, retention):
+    applying, unknown, timeout = ago(200), ago(200, 1), ago(200, 2)
+    for n, code in ((applying, "AAAAAA"), (unknown, "BBBBBB"), (timeout, "CCCCCC")):
         snap(n)
-        staged(n, code)
-    main.changes._pending["AAAAAA"] = PendingChange("AAAAAA", "r1", ["x"], "")
+        saved(n, code)
     ev("confirm_unknown", "BBBBBB")
     ev("confirm_timeout", "CCCCCC")
     retention(keep=1, max_age=1, unapplied=1)
     assert main.changes.prune("r1") == []
-    assert left() == {pend, unknown, timeout}
+    assert left() == {applying, unknown, timeout}
 
 
 @pytest.mark.parametrize("off, want", [
@@ -334,9 +358,31 @@ def test_save_snapshot_prunes_that_device(data, retention):
     snap(ago(0, 10), device="other")
     snap(ago(0, 11), device="other")
     retention(keep=2)
-    p = main.changes.save_snapshot("r1", RUNNING)
+    p = main.changes.save_snapshot("r1", RUNNING, "create_snapshot")
     assert p.stem in left() and len(left()) == 2
     assert len(left("other")) == 2                # other devices untouched
+
+
+def test_save_snapshot_never_removes_the_new_one(data, retention):
+    base = ago(1)
+    applied(base, "AAAAAA")
+    retention(keep=1)
+    p = main.changes.save_snapshot("r1", RUNNING, "create_snapshot")
+    assert left() == {base, p.stem}
+
+
+def test_save_snapshot_never_overwrites(data):
+    a = main.changes.save_snapshot("r1", "one", "create_snapshot")
+    b = main.changes.save_snapshot("r1", "two", "create_snapshot")
+    assert a != b and (a.read_text(), b.read_text()) == ("one", "two")
+
+
+def test_on_demand_snapshots_are_kept_like_applied_ones(data, retention):
+    names = {ago(8): "the 7-day rule does not apply", ago(100): "too old"}
+    for n in names:
+        snap(n)
+        log({"event": "create_snapshot", "snapshot": f"/x/r1/{n}.txt", "reason": names[n]})
+    assert [r for _, _, r in main.changes.prune("r1")] == ["max_age"]
 
 
 def test_startup_prunes_and_logs_retention(data, retention, caplog):
@@ -370,7 +416,7 @@ def test_list_snapshots_table(data):
     assert r.status_code == 200, r.text
     lines = r.text.splitlines()
     assert lines[0] == ("Snapshots for r1 (4, newest first). Each snapshot is the configuration "
-                        "BEFORE the change.")
+                        "BEFORE the change (on demand: when it was created).")
     assert lines[2].split() == ["NAME", "SIZE", "TRIGGER", "CHANGE", "STATUS", "REASON"]
     rows = [l.split(None, 5) for l in lines[3:7]]
     assert [r_[0] for r_ in rows] == ["20261015-201502", "20261015-193011", "20261014-110847", "20261014-110120"]
@@ -399,7 +445,7 @@ def test_list_snapshots_marks_placeholders(data):
 @pytest.mark.parametrize("device, why", [
     ("srv1", "has no configuration to snapshot"),
     ("ro1", "read-only (access=ro)"),
-    ("r1", "no change has been staged on it yet"),
+    ("r1", "no change has been applied to it yet"),
 ])
 def test_list_snapshots_empty(data, device, why):
     r = get("/list_snapshots", device=device)
@@ -445,6 +491,13 @@ def test_get_snapshot_missing_is_404(data):
 
 
 class TextPool:
+    @contextmanager
+    def hold(self, dev, budget):
+        yield
+
+    def snapshot(self, dev, budget=None):
+        return self.run(dev, [dev.platform.snapshot])[0][1]
+
     def run(self, dev, cmds, **kw):
         return [(c, RUNNING) for c in cmds]
 
@@ -470,8 +523,8 @@ def test_get_snapshot_truncates_with_filter_hint(data, monkeypatch):
 
 def test_openapi_has_the_snapshot_tools():
     paths = client.get("/openapi.json").json()["paths"]
-    for tool in ("list_snapshots", "get_snapshot"):
-        op = paths[f"/{tool}"]["get"]
+    for tool, verb in (("list_snapshots", "get"), ("get_snapshot", "get"), ("create_snapshot", "post")):
+        op = paths[f"/{tool}"][verb]
         assert op["operationId"] == tool
         assert f"{tool}(device='r1'" in op["description"]
     params = {p["name"] for p in paths["/get_snapshot"]["get"]["parameters"]}
@@ -523,31 +576,107 @@ def test_linux_propose_saves_no_snapshot(data, monkeypatch):
     monkeypatch.setattr(main, "pool", ChangePool())
     r = client.post("/propose_change", json={"device": "srv1", "config": "sudo cp /etc/x /etc/x.bak"}, headers=H)
     assert r.status_code == 200 and "STAGED" in r.text, r.text
-    assert "No config snapshot: this platform has none" in r.text and "Snapshot saved" not in r.text
+    assert "No config snapshot: this platform has none" in r.text and "confirm_change saves" not in r.text
     assert main.pool.ran == [], "no snapshot command is run"
     assert not (state.SNAP_DIR / "srv1").exists()
     rec = [json.loads(l) for l in state.AUDIT_FILE.read_text().splitlines()][-1]
-    assert rec["event"] == "propose_change" and rec["snapshot"] == ""
+    assert rec["event"] == "propose_change" and "snapshot" not in rec
     code = r.text.split("Change ID: ")[1][:6]
     a = client.post("/confirm_change", params={"code": code}, headers=H)
     assert a.status_code == 200 and "APPLIED" in a.text and "corrective propose_change" in a.text, a.text
-    assert state.snapshot_index("srv1") == {}
+    assert state.snapshot_index("srv1") == {} and not (state.SNAP_DIR / "srv1").exists()
     r = client.post("/rollback_change", params={"device": "srv1"}, headers=H)
     assert r.status_code == 200 and "no configuration snapshots either" in r.text, r.text
     r = get("/list_snapshots", device="srv1")
     assert "has no configuration to snapshot" in r.text, r.text
 
 
-def test_snapshot_platforms_still_save_one(data, monkeypatch):
+def events():
+    return [json.loads(l) for l in state.AUDIT_FILE.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("path, kw, status", [
+    ("/propose_change", {"json": {"device": "r1", "config": "interface Loopback1"}}, "applied"),
+    ("/propose_change", {"json": {"device": "r1", "config": "clear x", "mode": "exec"}}, "applied"),
+    ("/rollback_change", {"params": {"device": "r1"}}, "applied (rollback)"),
+])
+def test_the_snapshot_is_taken_by_confirm_change(data, monkeypatch, path, kw, status):
     monkeypatch.setattr(main, "pool", ChangePool())
-    r = client.post("/propose_change", json={"device": "r1", "config": "interface Loopback1"}, headers=H)
-    name = r.text.split("Snapshot saved: ")[1].split("\n")[0]
-    assert state.SNAP_NAME.match(name) and state.snapshot_path("r1", name).read_text() == RUNNING, r.text
+    r = client.post(path, headers=H, **kw)
+    assert r.status_code == 200 and "confirm_change saves a configuration snapshot" in r.text, r.text
+    assert main.pool.ran == [] and left() == set(), "staging touches neither the device nor the disk"
     code = r.text.split("Change ID: ")[1][:6]
-    assert main.changes.index("r1")[name].status.startswith("pending")
-    client.post("/confirm_change", params={"code": code}, headers=H)
-    assert main.changes.index("r1")[name].status == "applied"
-    assert "Rollback base (last applied change): " + name in get("/list_snapshots", device="r1").text
+    a = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert a.status_code == 200, a.text
+    assert main.pool.ran[0] == ["show running-config"], "before the change"
+    (name,) = left()
+    assert state.snapshot_path("r1", name).read_text() == RUNNING
+    assert f"get_snapshot(device='r1', name='{name}')" in a.text, a.text
+    assert state.snapshot_index("r1")[name].status == status
+    assert [e["event"] for e in events()] == [
+        "rollback_staged" if "rollback" in path else "propose_change", "snapshot_saved", "confirm_change"]
+
+
+def test_a_refused_approval_takes_no_snapshot(data, monkeypatch):
+    from app.approval import Approver, new_secret
+    monkeypatch.setattr(main, "pool", ChangePool())
+    monkeypatch.setattr(main, "approver", Approver(secret=new_secret(), mode="totp"))
+    r = client.post("/propose_change", json={"device": "r1", "config": "interface Loopback1"}, headers=H)
+    code = r.text.split("Change ID: ")[1][:6]
+    assert client.post("/confirm_change", params={"code": code, "approval": "123"}, headers=H).status_code == 403
+    assert main.pool.ran == [] and left() == set()
+
+
+def test_not_sent_asks_for_a_new_approval_code(data, monkeypatch):
+    from app.approval import STEP_SECONDS, Approver, hotp, new_secret, normalize_secret
+    secret = new_secret()
+    pool = ChangePool()
+    monkeypatch.setattr(pool, "snapshot", lambda dev, budget=None: (_ for _ in ()).throw(RuntimeError("no answer")))
+    monkeypatch.setattr(main, "pool", pool)
+    monkeypatch.setattr(main, "approver", Approver(secret=secret, mode="totp"))
+    r = client.post("/propose_change", json={"device": "r1", "config": "interface Loopback1"}, headers=H)
+    code = r.text.split("Change ID: ")[1][:6]
+    otp = hotp(normalize_secret(secret), int(time.time() // STEP_SECONDS))
+    r = client.post("/confirm_change", params={"code": code, "approval": otp}, headers=H)
+    assert r.status_code == 502 and "NOT APPLIED" in r.text and "NEW 6-digit code" in r.text, r.text
+    assert events()[-1]["event"] == "confirm_not_sent" and left() == set()
+
+
+# -------------------------------------------------------- create_snapshot ---
+
+@pytest.mark.parametrize("device", ["r1", "ro1"])
+def test_create_snapshot(data, monkeypatch, device):
+    monkeypatch.setattr(main, "pool", ChangePool())
+    r = client.post("/create_snapshot", params={"device": device, "reason": "baseline"}, headers=H)
+    assert r.status_code == 200 and "Nothing was changed" in r.text and "hostname" not in r.text, r.text
+    (name,) = left(device)
+    assert f"get_snapshot(device='{device}', name='{name}')" in r.text
+    info = state.snapshot_index(device)[name]
+    assert (info.trigger, info.status, info.reason, info.code) == ("create_snapshot", "on demand", "baseline", None)
+    table = get("/list_snapshots", device=device).text
+    assert "on demand  baseline" in table and "Rollback base (last applied change): none" in table, table
+    got = get("/get_snapshot", device=device, name=name).text
+    assert "Created on demand" in got and got.endswith(RUNNING), got
+
+
+def test_create_snapshot_refusals(data, monkeypatch):
+    monkeypatch.setattr(main, "pool", ChangePool())
+    r = client.post("/create_snapshot", params={"device": "srv1"}, headers=H)
+    assert r.status_code == 400 and "No snapshot saved" in r.text and main.pool.ran == [], r.text
+    assert client.post("/create_snapshot", params={"device": "nope"}, headers=H).status_code == 404
+    assert client.post("/create_snapshot", params={"device": "r1"}).status_code == 401
+    monkeypatch.setattr(main.pool, "snapshot", lambda dev, budget=None: (_ for _ in ()).throw(RuntimeError("no answer")))
+    r = client.post("/create_snapshot", params={"device": "r1"}, headers=H)
+    assert r.status_code == 502 and "No snapshot saved" in r.text and left() == set(), r.text
+
+
+def test_on_demand_snapshot_is_never_the_rollback_base(data, monkeypatch):
+    applied("20261015-100000", "AAAAAA", device="ios1")
+    snap("20261015-110000", device="ios1", text="hostname manual\n")
+    log({"event": "create_snapshot", "device": "ios1", "snapshot": "/x/ios1/20261015-110000.txt"})
+    r = client.post("/rollback_change", params={"device": "ios1"}, headers=H)
+    assert "Snapshot 20261015-100000 is the configuration BEFORE change AAAAAA" in r.text, r.text
+    assert "20261015-110000" not in r.text, "it belongs to no change, applied or not"
 
 
 # ------------------------------------------- a line the device rejected ---
@@ -577,14 +706,14 @@ def test_rejected_line_is_never_reported_as_applied(data, monkeypatch, device, s
     monkeypatch.setattr(main, "pool", RejectPool(state_))
     r = client.post("/propose_change", json={"device": device, "config": CHANGE}, headers=H)
     code = r.text.split("Change ID: ")[1][:6]
-    name = r.text.split("Snapshot saved: ")[1].split("\n")[0]
     a = client.post("/confirm_change", params={"code": code}, headers=H)
     assert a.status_code == 422 and says in a.text, a.text
     assert "line 4 of 5 ('interface Ethernet3/0/1')" in a.text and "Hint:" in a.text and "quit" in a.text
     assert "APPLIED on" not in a.text.replace("NOT APPLIED on", "").replace("PARTIALLY APPLIED on", "")
     last = json.loads(state.AUDIT_FILE.read_text().splitlines()[-1])
     assert last["event"] == "confirm_rejected" and last["state"] == state_ and last["line"] == 4
-    assert main.changes.index(device)[name].status == status
+    (name,) = left(device)
+    assert state.snapshot_index(device)[name].status == status
     # the staged change is used up either way
     assert client.post("/confirm_change", params={"code": code}, headers=H).status_code == 404
 

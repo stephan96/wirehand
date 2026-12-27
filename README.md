@@ -2,7 +2,7 @@
 
 *LLM-driven network operations, with human approval for every change.*
 
-**Version:** 0.6.7 · **License:** [Apache-2.0](LICENSE)
+**Version:** 0.7.0 · **License:** [Apache-2.0](LICENSE)
 
 ## Contents
 
@@ -96,7 +96,7 @@ one of the existing platforms does. See
 Both demos use Cisco XRd devices running in [containerlab](https://containerlab.dev/).
 
 **Configuration** - an LLM proposes a configuration change, a human approves it,
-wirehand applies and snapshots it.
+wirehand snapshots the device and applies it.
 
 https://github.com/user-attachments/assets/dfb961e7-9b55-480c-8ec8-f4645a874474
 
@@ -128,11 +128,12 @@ Listed in the order a session typically uses them.
 | `list_devices(refresh, check)` | read | Device names, platform, access level, CONFIRM (what applying a change needs: `totp` = authenticator code + change ID, `off` = change ID only, `-` = read-only), mgmt IP. `refresh=true` forces a rescan; `check=true` adds a STATE column (up / DOWN / `up?`) by TCP-probing each SSH port from the wirehand host. |
 | `get_facts(device)` | read | One-call overview bundle (version, interfaces, routing summary, neighbors, recent log) - the intended first step of an analysis. |
 | `run_read(device, commands, filter, context)` | read | Read-only commands. On network devices a blocklist plus argument-level checks; on **Linux devices an allow-list**: only known read-only commands run at all, everything else is refused (see "Key properties"). `device` accepts several names comma-separated. `filter` is a server-side case-insensitive regex; only matching lines (plus `context` surrounding lines) are returned - essential for running-configs and logs. |
-| `propose_change(device, config, reason, mode)` | stage | Takes a snapshot, builds a preview, returns a 6-char change ID. **Applies nothing.** `mode='config'` (default) = configuration lines; `mode='exec'` = operational maintenance commands (reset, clear, process restarts) that must run in user/exec view - e.g. Huawei `reset ospf process 1`. |
-| `confirm_change(code, approval)` | write | Applies the staged change identified by its change ID (`code`): config mode + commit/save for `config`, plain exec for `exec` and for a staged `rollback`. Requires `access: rw` and - unless confirmation is switched off for that device - `approval`: the current 6-digit one-time code from the operator's authenticator app. See "Approving changes". |
+| `propose_change(device, config, reason, mode)` | stage | Checks that the device is reachable, builds a preview, returns a 6-char change ID. **Applies nothing.** `mode='config'` (default) = configuration lines; `mode='exec'` = operational maintenance commands (reset, clear, process restarts) that must run in user/exec view - e.g. Huawei `reset ospf process 1`. |
+| `confirm_change(code, approval)` | write | Saves a configuration snapshot, then applies the staged change identified by its change ID (`code`): config mode + commit/save for `config`, plain exec for `exec` and for a staged `rollback`. Requires `access: rw` and - unless confirmation is switched off for that device - `approval`: the current 6-digit one-time code from the operator's authenticator app. See "Approving changes". |
 | `rollback_change(device)` | stage | IOS-XR / VRPv8 / Junos: *stages* a native rollback of the last commit and returns a change ID - **undoes nothing** until `confirm_change`. Other platforms: touches nothing and returns the snapshot from before the last **applied** change, so a corrective change can be proposed. Linux has no snapshots. |
-| `list_snapshots(device)` | read | The saved configuration snapshots of a device, newest first: change ID, what became of the change (applied, expired, denied, pending, ...), reason, and the rollback base. See "Audit log & snapshots". |
-| `get_snapshot(device, name, filter, context)` | read | One snapshot (`name` from `list_snapshots`, or `latest`): the configuration **before** the named change, unmodified. `filter` / `context` work as in `run_read`. |
+| `create_snapshot(device, reason)` | read | Saves the current configuration as a snapshot on demand, e.g. as a baseline before a maintenance window. Changes nothing on the device, needs no approval, works on `access: ro` devices too. Not needed before a change - `confirm_change` saves one itself. Linux has no snapshots. |
+| `list_snapshots(device)` | read | The saved configuration snapshots of a device, newest first: change ID, what became of the change (applied, rejected, outcome unknown, on demand, ...), reason, and the rollback base. See "Audit log & snapshots". |
+| `get_snapshot(device, name, filter, context)` | read | One snapshot (`name` from `list_snapshots`, or `latest`): the configuration **before** the named change (on demand: when it was created), unmodified. `filter` / `context` work as in `run_read`. |
 | `get_audit_log(device, n)` | read | The last `n` audit entries, optionally filtered by device. |
 
 Output of every tool is plain text (small local models handle text much better than
@@ -172,7 +173,7 @@ output together with the hint to use `filter`.
   `confirm_change` that runs out of time answers `OUTCOME UNKNOWN` instead of guessing,
   and a change command is never sent twice (see "Timeouts and unknown outcomes").
 - **Everything is logged.** Every tool call lands in an append-only audit log; every
-  proposed change first saves a configuration snapshot - except on Linux, which has no
+  applied change first saves a configuration snapshot - except on Linux, which has no
   configuration to snapshot (see "Audit log & snapshots").
 
 ## Installation
@@ -395,6 +396,32 @@ automatic snapshot cleanup (see "Audit log & snapshots"). Behaviour changes:
   marked in `list_snapshots` and removed by the cleanup.
 - `confirm_change` answers name the pre-change snapshot by name, with the `get_snapshot`
   call to read it, instead of a file path.
+
+**Upgrading to 0.7.0:** the configuration snapshot moves from `propose_change` /
+`rollback_change` to `confirm_change`, and there is a new tool, `create_snapshot`. What
+changes:
+
+- **`confirm_change` takes the snapshot**, right before it applies the change and without
+  letting another wirehand call in between. Before, every proposal left a snapshot behind,
+  also when it was never confirmed, and a snapshot could be up to 10 minutes older than
+  the change it belongs to.
+- **No snapshot, no change.** If connecting or the snapshot fails, `confirm_change` answers
+  `NOT APPLIED` (504 / 502, audit `confirm_not_sent`) and sends nothing. The change stays
+  staged under the same change ID; in totp mode it needs a **new** approval code. An error
+  message or empty output is no longer saved as if it were the configuration.
+- **`WIREHAND_DEADLINE_CONFIRM` now covers snapshot and change together** (still 60 s, so
+  the front-end timeout stays as it is). Raise both for devices with a long configuration
+  *and* a slow commit. `WIREHAND_DEADLINE_PROPOSE` is gone; remove it from `.env`.
+- **`propose_change` and `rollback_change` no longer log in to the device.** They only test
+  the SSH port (`WIREHAND_CHECK_TIMEOUT`, 2 s) and answer 502 if it does not respond. Wrong
+  credentials show up in `confirm_change` (401), which uses up the change ID.
+- **`create_snapshot(device, reason)`** saves the current configuration on demand.
+- Audit: new events `snapshot_saved`, `create_snapshot`, `confirm_not_sent` and
+  `device_unreachable`; `propose_timeout` is gone, and `propose_change` / `rollback_staged`
+  no longer have a `snapshot` field. Snapshots from older versions stay readable and keep
+  their status.
+- Toggle the tool server in Open WebUI so the model sees the new tool, and add
+  `create_snapshot` to your system prompt if it lists the tools.
 
 **Upgrading to 0.6.7:** adds the [installer](#installer). Nothing changes for existing setups.
 
@@ -687,7 +714,7 @@ rejected when the inventory loads, and every file needs its counterpart in
 | Key | What it decides |
 | --- | --- |
 | `facts` | the commands `get_facts` runs |
-| `snapshot` | the command whose output is saved before every change (`null` on Linux: nothing is saved) |
+| `snapshot` | the command whose output is saved before every change and by `create_snapshot` (`null` on Linux: nothing is saved) |
 | `session.enable` | call `enable()` when the device has a `secret` |
 | `session.prep` | commands sent once when a session opens (Huawei: `mmi-mode enable`) |
 | `change.apply` | `config_set` (Netmiko config mode) or `shell` (each line is a command) |
@@ -854,7 +881,7 @@ message. Same text as above, with the middle paragraph added:
 > again.
 >
 > Tool availability: the wirehand tools (list_devices, get_facts, run_read,
-> propose_change, confirm_change, rollback_change, list_snapshots, get_snapshot,
+> propose_change, confirm_change, rollback_change, create_snapshot, list_snapshots, get_snapshot,
 > get_audit_log) are only present when
 > the wirehand tool server is enabled for this chat. If a request requires one of them
 > and it is not among your available tools, do NOT answer from your own knowledge, do
@@ -1196,15 +1223,14 @@ its own.
 
 | Setting (env) | Default | Limits | When it expires |
 |---|---|---|---|
-| `WIREHAND_DEADLINE_READ` | 60 s | a whole `run_read` (all devices) or `get_facts` call | 504 `TIMED OUT ... Nothing was changed`; audit `read_timeout` |
-| `WIREHAND_DEADLINE_PROPOSE` | 60 s | `propose_change` / `rollback_change` (the configuration snapshot) | 504 `TIMED OUT ... Nothing was staged and nothing was applied`, no code; audit `propose_timeout` |
-| `WIREHAND_DEADLINE_CONFIRM` | 60 s | `confirm_change` (sending, commit/save, answering device questions) | 504 `OUTCOME UNKNOWN ... Do NOT retry`; the change ID is used up; audit `confirm_timeout` |
+| `WIREHAND_DEADLINE_READ` | 60 s | a whole `run_read` (all devices), `get_facts` or `create_snapshot` call | 504 `TIMED OUT ... Nothing was changed`; audit `read_timeout` |
+| `WIREHAND_DEADLINE_CONFIRM` | 60 s | `confirm_change` (snapshot, sending, commit/save, answering device questions) | before anything was sent: 504 `TIMED OUT ... NOT APPLIED`, the change stays staged; audit `confirm_not_sent`. After that: 504 `OUTCOME UNKNOWN ... Do NOT retry`, the change ID is used up; audit `confirm_timeout` |
 | `WIREHAND_LOCK_WAIT` | 20 s | waiting for another call on the same device to finish | 409 `DEVICE BUSY ... Nothing was sent`, retry later; audit `device_busy`. For `confirm_change` the change stays staged under the same code |
-| `WIREHAND_CMD_TIMEOUT` | 45 s | one read command (Netmiko `read_timeout`) | the read is retried once on a fresh connection; if that fails too, the error appears in that command's output |
+| `WIREHAND_CMD_TIMEOUT` | 45 s | one read command (Netmiko `read_timeout`) | the read is retried once on a fresh connection; if that fails too, the error appears in that command's output (a snapshot fails instead: nothing is saved, and `confirm_change` applies nothing) |
 | `WIREHAND_CHANGE_CMD_TIMEOUT` | 45 s | one change step: each exec/rollback command, the config lines, `commit` | 502 `NOT CONFIRMED - OUTCOME UNKNOWN`, never retried; audit `confirm_unknown` |
 | inventory `timeout` | 30 s | nothing over SSH (see "Every key a device accepts") | - |
-| `WIREHAND_CHECK_TIMEOUT` | 2 s | one TCP probe of `list_devices(check=true)` | the device is shown as `DOWN` |
-| SSH connect | 15 s TCP, 30 s banner | opening a session (fixed) | 502 `connection timeout` (read path: noted for that device) |
+| `WIREHAND_CHECK_TIMEOUT` | 2 s | one TCP probe of `list_devices(check=true)`, `propose_change` and `rollback_change` | the device is shown as `DOWN`; nothing is staged, 502, audit `device_unreachable` |
+| SSH connect | 15 s TCP, 30 s banner | opening a session (fixed) | 502 `connection timeout` (read path: noted for that device; `confirm_change`: `NOT APPLIED`, still staged) |
 
 The per-step limits are also capped at **the time left in the deadline**, and no step
 starts with less than 1 s left. Netmiko's `commit()` defaults to 120 s, so wirehand passes
@@ -1214,7 +1240,7 @@ per-step limit **below** its deadline. Otherwise the step never ends on its own 
 (with a clean error), and the deadline always cuts it off with a 504. wirehand logs a
 warning at startup when that is the case.
 
-All six timeout settings above the inventory row can be set in `.env` (see
+All five timeout settings above the inventory row can be set in `.env` (see
 `.env.example`); `docker-compose.yml` falls back to the defaults shown. After a change,
 run `docker compose up -d` - a plain `restart` does not reread `.env`.
 
@@ -1232,6 +1258,7 @@ until the SSH connect limits above run out. Calls in that time get 409 `DEVICE B
 | 504 `OUTCOME UNKNOWN` | the deadline ran out while the change was being applied | do not retry; check the state with `run_read`, report to the user |
 | 502 `NOT CONFIRMED - OUTCOME UNKNOWN` | a change step failed after it was sent (e.g. the connection dropped) | the same |
 | 502 `NOT COMPLETED` | the device is still asking a question; the operation did not run | report it; it needs a `prompts` fix on the host |
+| 504 / 502 `NOT APPLIED ... still staged` | connecting or the configuration snapshot failed; nothing was sent | tell the user, then call `confirm_change` again; in totp mode with a **new** approval code |
 | 409 `DEVICE BUSY` | another call still holds the device; nothing was sent | wait, then call `confirm_change` again; in totp mode with a **new** approval code |
 
 A change command is **never sent twice**. Reads reconnect and retry once after an error,
@@ -1249,11 +1276,13 @@ Everything lives in the named volume `wirehand_data` (`/app/data` inside the con
 
 ```
 /app/data/audit.jsonl                                # append-only audit trail
-/app/data/snapshots/<device>/<YYYYmmdd-HHMMSS>.txt   # configuration BEFORE a staged change
+/app/data/snapshots/<device>/<YYYYmmdd-HHMMSS>.txt   # configuration BEFORE a change, or on demand
 ```
 
-A snapshot is saved each time `propose_change` or `rollback_change` stages a change -
-**before** anything is applied, so it is the configuration *before* that change. Linux
+`confirm_change` saves a snapshot each time, right **before** it applies a change (or a
+staged rollback), so it is the configuration *before* that change. A proposal that is
+never confirmed leaves no snapshot. If the snapshot fails, the change is not applied.
+`create_snapshot` saves one on demand, also on read-only devices. Linux
 devices have no configuration to snapshot and save none (`snapshot: null` in
 `config/platforms/linux.yaml`); backups belong in the change itself. What became of the
 change is not stored with the file: wirehand reads it from the audit log by change ID.
@@ -1265,11 +1294,11 @@ change is not stored with the file: wirehand reads it from the audit log by chan
 User:  Which config snapshots are there for xrd-test-xrd1?
 Model: list_snapshots(device='xrd-test-xrd1')
 
-Snapshots for xrd-test-xrd1 (4, newest first). Each snapshot is the configuration BEFORE the change.
+Snapshots for xrd-test-xrd1 (4, newest first). Each snapshot is the configuration BEFORE the change (on demand: when it was created).
 
 NAME              SIZE    TRIGGER          CHANGE  STATUS              REASON
 20261015-201502   14.2k   propose_change   65C02D  applied             OSPF cost on Gi0/0/0/1
-20261015-193011   14.1k   propose_change   A1B2C3  expired             test loopback
+20261015-193011   14.1k   create_snapshot  -       on demand           baseline before maintenance
 20261014-110847   14.1k   rollback_staged  9F3E21  applied (rollback)  -
 20261014-110120   13.9k   -                -       no audit entry      -
 
@@ -1285,13 +1314,13 @@ Model: get_snapshot(device='xrd-test-xrd1', name='20261015-201502', filter='rout
 |---|---|
 | `applied` / `applied (rollback)` | `confirm_change` applied it (a wrong approval code before does not matter) |
 | `applied partially (line N rejected, not saved)` | VRP5: the device rejected line N, the lines before it are active (see "Rejected config lines") |
-| `outcome unknown` | `confirm_change` ran into a timeout or a broken connection after sending, or a rejected VRP8 change whose discard could not be verified |
-| `pending (N min left)` | still staged, can still be confirmed |
+| `outcome unknown` | `confirm_change` ran into a timeout or a broken connection after sending, or a rejected VRP8 change whose discard could not be verified; also while the change is being applied, or if wirehand was stopped during it |
+| `on demand` | saved by `create_snapshot`; belongs to no change and is never the rollback base |
 | `incomplete` | the device asked a question wirehand could not answer; nothing ran |
 | `failed` | `confirm_change` failed before anything reached the device (connection, credentials) |
 | `rejected` | the device rejected a line; nothing was committed and nothing is left behind |
-| `denied` | only refused approval codes, then the change ID expired |
-| `expired` | staged, never confirmed |
+| `denied` | (before 0.7.0) only refused approval codes, then the change ID expired |
+| `expired` | (before 0.7.0) staged, never confirmed |
 | `no audit entry` | no audit entry names this file (e.g. the audit log was cleared) |
 
 **Snapshot content is returned unfiltered.** `get_snapshot` returns the file as the
@@ -1310,7 +1339,7 @@ device printed it, including whatever secrets the running configuration contains
 
 The rules run in this order. **Never removed**, whatever the rules say: the snapshot of
 the last applied configuration change (the rollback base, even when it is older than
-`MAX_AGE_DAYS`), and snapshots whose change is `pending` or has an `outcome unknown`.
+`MAX_AGE_DAYS`), and snapshots whose change has an `outcome unknown`.
 Protected snapshots count towards `KEEP`, but the next-oldest one goes instead. Each
 removal is audited as `snapshot_pruned` with `snapshot` and `reason` (`unapplied_age`,
 `max_age`, `max_count`); empty device folders are removed. The age comes from the file
@@ -1318,8 +1347,10 @@ name (container local time). Startup logs the active rules, and warns when `KEEP
 `MAX_AGE_DAYS` are both `0`, because snapshots then grow without limit. Reading tools
 never remove anything.
 
-Two snapshots of the same device within the same second share a name; the second one
-overwrites the first.
+Names have a resolution of one second. A second snapshot of the same device within the
+same second waits for the next one; nothing is overwritten. On-demand snapshots count
+towards `KEEP` and `MAX_AGE_DAYS`, not towards `UNAPPLIED_DAYS`. A snapshot removed because
+the change could not be sent in time is logged with `reason=not_sent`.
 
 **From the shell:**
 
@@ -1347,7 +1378,8 @@ docker cp wirehand:/app/data ./wirehand-data-backup
 
 Each audit entry holds timestamp, event (`run_read`, `propose_change`, `confirm_change`,
 `rollback_staged`, `rollback_snapshot`, `confirm_denied`, `confirm_incomplete`, `confirm_rejected`,
-`confirm_unknown`, `confirm_timeout`, `read_timeout`, `propose_timeout`, `device_busy`,
+`confirm_unknown`, `confirm_timeout`, `read_timeout`, `confirm_not_sent`, `device_busy`,
+`device_unreachable`, `snapshot_saved`, `create_snapshot`,
 `list_snapshots`, `get_snapshot`, `snapshot_pruned`, ...), device, the commands/lines
 involved and, for changes, the change ID and snapshot path - never credentials. The file
 is plain JSONL: one JSON object per line, greppable and jq-able.
@@ -1363,11 +1395,13 @@ changes with age).
 | `PermissionError ... inventory.yaml` at startup | container uid != owner of the 600-file | rebuild with `docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)`; once: `docker volume rm wirehand_wirehand_data` |
 | `env var 'X' which is not set` | dotenv syntax (spaces, `#` in value) or `.env` edited without recreate | fix syntax; `docker compose up -d` (not `restart`) |
 | Browser: "Failed to fetch", log: `OPTIONS ... 400/405` | CORS preflight rejected | check `WIREHAND_CORS_ORIGINS`; tool URL must be reachable from the *browser* |
-| Open WebUI shows an old version, or the model does not know `list_snapshots` / `get_snapshot` | cached OpenAPI spec | toggle the tool-server entry off/on or re-add it |
+| Open WebUI shows an old version, or the model does not know `create_snapshot` | cached OpenAPI spec | toggle the tool-server entry off/on or re-add it |
 | Model runs `reset`/`clear` into a 403 | maintenance command on the read path | that is by design - `propose_change(mode='exec')` is the way |
 | `confirm_change` returns 502 `NOT COMPLETED: the device asked ...` | the platform asks a question wirehand does not know | add the pattern to `prompts` in `config/platforms/` and restart; nothing was applied, the session was dropped |
 | `confirm_change` returns 504 `OUTCOME UNKNOWN` | the device did not finish within `WIREHAND_DEADLINE_CONFIRM` | check the device state with `run_read` and decide by hand; nothing is rolled back automatically. If the device is just slow at committing, raise `WIREHAND_DEADLINE_CONFIRM` (and the front-end's tool timeout with it) |
 | `confirm_change` returns 502 `NOT CONFIRMED - OUTCOME UNKNOWN` | the connection broke after the change was sent | check the device state with `run_read`; the change ID is used up, propose again if needed |
+| `confirm_change` returns 504 / 502 `NOT APPLIED ... still staged` | connecting to the device or saving its configuration snapshot failed; nothing was sent | fix what the answer names, then confirm again (totp: with a new code). If the configuration is just long, raise `WIREHAND_CMD_TIMEOUT` and `WIREHAND_DEADLINE_CONFIRM` (and the front-end's tool timeout with them) |
+| `propose_change` returns 502 `does not answer on its SSH port` | the device is down or not reachable from the wirehand host | `list_devices(check=true)`; propose again once it is up |
 | HTTP 409 `DEVICE BUSY` | another call (often one that timed out) still holds that device | wait a minute and retry; nothing was sent |
 | The model reports a timeout, wirehand's audit log shows the call succeeded | the front-end's tool timeout is shorter than wirehand's deadline | raise the front-end's tool timeout above 60 s (or above your `WIREHAND_DEADLINE_*`) |
 | `confirm_change` returns 503 with a setup hint | `WIREHAND_CONFIRM_MODE=totp` but no usable `WIREHAND_TOTP_SECRET` | generate one (`docker exec wirehand python -m app.approval --new`), put it in `.env`, `docker compose up -d` - or set `WIREHAND_CONFIRM_MODE=off` |
@@ -1392,7 +1426,7 @@ python -m pytest tests/                  # read path, platform files, approval c
 PYTHONPATH=. python tests/test_api.py    # full propose/confirm/rollback/approval flow against a fake pool
 ```
 
-`tests/toolcall_suite.md` is an 18-prompt regression set for judging how reliably a
+`tests/toolcall_suite.md` is a 20-prompt regression set for judging how reliably a
 given LLM drives these tools - run it after every model or prompt change.
 
 ## Design rules
@@ -1419,7 +1453,7 @@ observed in practice.
 
 **1. Few tools, each with a clear job.**
 With twenty similar-sounding tools, a small model regularly picks the wrong one. wirehand
-has nine, and their names say what they do (`list_devices`, `run_read`,
+has ten, and their names say what they do (`list_devices`, `run_read`,
 `propose_change`, `list_snapshots`, ...). Fewer choices mean fewer wrong choices.
 
 **2. Simple arguments - mostly plain text.**

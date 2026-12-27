@@ -6,6 +6,7 @@ is never reported as APPLIED / EXECUTED / ROLLED BACK."""
 import os
 import sys
 import tempfile
+from contextlib import contextmanager
 
 import pytest
 
@@ -32,6 +33,12 @@ from app.transport import OutcomeUnknown, Pool  # noqa: E402
 
 H = {"Authorization": "Bearer k"}
 client = TestClient(main.app)
+
+
+@pytest.fixture(autouse=True)
+def reachable(monkeypatch):
+    """1.1.1.1 does not answer; staging a change checks that first."""
+    monkeypatch.setattr(main, "check_devices", lambda devs: {d.name: True for d in devs})
 
 
 # ------------------------------------------------------------ transport ---
@@ -103,6 +110,13 @@ class RecordingPool:
     """Records how confirm_change calls the pool; can fail on the change path."""
     def __init__(self, fail_change=False):
         self.fail_change, self.calls = fail_change, []
+
+    @contextmanager
+    def hold(self, dev, budget):
+        yield
+
+    def snapshot(self, dev, budget=None):
+        return self.run(dev, [dev.platform.snapshot])[0][1]
 
     def run(self, dev, cmds, timeout=60, prompts="no", idempotent=True, **kw):
         self.calls.append(("run", tuple(cmds), idempotent))
@@ -193,20 +207,20 @@ def test_busy_device_is_409_and_nothing_sent(held):
     assert time.monotonic() - t0 < 2
     assert client.get("/run_read", params={"device": "r1", "commands": "show clock"},
                       headers=H).status_code == 409
+    assert client.post("/create_snapshot", params={"device": "r1"}, headers=H).status_code == 409
+    # staging sends nothing, so it does not need the device
     r = client.post("/propose_change", json={"device": "r1", "config": "interface Loopback1"}, headers=H)
-    assert r.status_code == 409 and "STAGED" not in r.text, r.text
+    assert r.status_code == 200 and "STAGED" in r.text, r.text
     assert held.first.sent == []
 
 
 def test_busy_confirm_keeps_the_change_staged(held):
     main.pool = held
     s = held._get(_dev())
-    s.lock.release()
     code = _staged("/rollback_change", params={"device": "r1"})
-    s.lock.acquire()
     r = client.post("/confirm_change", params={"code": code}, headers=H)
     assert r.status_code == 409 and "NOT APPLIED" in r.text and code in r.text, r.text
-    assert "rollback configuration last 1" not in held.first.sent
+    assert held.first.sent == [], "neither the snapshot nor the change"
     s.lock.release()
     r = client.post("/confirm_change", params={"code": code}, headers=H)   # retry later works
     assert r.status_code == 200 and "ROLLED BACK" in r.text, r.text
@@ -262,7 +276,7 @@ class HungConn(FakeConn):
 @pytest.fixture
 def hung(pool, monkeypatch):
     monkeypatch.setattr(transport, "MIN_STEP", 0.05)
-    for name in ("DEADLINE_READ", "DEADLINE_PROPOSE", "DEADLINE_CONFIRM"):
+    for name in ("DEADLINE_READ", "DEADLINE_CONFIRM"):
         monkeypatch.setattr(main, name, DEADLINE)
     main.pool = pool
 
@@ -319,17 +333,113 @@ def test_hung_read_is_504_nothing_changed(hung):
     assert "read_timeout" in _audit_events()
 
 
-def test_hung_snapshot_stages_nothing(hung):
+@pytest.mark.parametrize("staging", [
+    ("/propose_change", {"json": {"device": "r1", "config": "interface Loopback1"}}),
+    ("/rollback_change", {"params": {"device": "r1"}}),
+])
+def test_hung_snapshot_applies_nothing_and_keeps_the_change(hung, staging):
+    path, kw = staging
+    code = _staged(path, **kw)
+    conn = hung.hang_on("running")
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 504 and "NOT APPLIED" in r.text and "still staged" in r.text, r.text
+    assert "OUTCOME UNKNOWN" not in r.text, "nothing was sent, so the outcome is known"
+    assert conn.sent == ["show running-config"]
+    assert _lock_freed(hung)
+    assert "confirm_not_sent" in _audit_events()
+    hung.hang_on("nothing")
+    r = client.post("/confirm_change", params={"code": code}, headers=H)      # same change ID
+    assert r.status_code == 200, r.text
+
+
+def test_hung_create_snapshot_is_504_nothing_changed(hung):
     hung.hang_on("running")
+    r = client.post("/create_snapshot", params={"device": "r1"}, headers=H)
+    assert r.status_code == 504 and "Nothing was changed" in r.text, r.text
+    assert _lock_freed(hung)
+
+
+def test_no_time_left_after_the_snapshot_sends_nothing(hung, monkeypatch):
+    """The snapshot worked but used up the deadline: the change is not started,
+    and the snapshot of a change that was not sent is removed again."""
+    code = _staged("/propose_change", json={"device": "r1", "config": "interface Loopback1"})
+    conn = hung.hang_on("nothing")
+    real, paths = main.changes.save_snapshot, []
+
+    def slow(*a, **kw):
+        paths.append(real(*a, **kw))
+        time.sleep(DEADLINE)
+        return paths[-1]
+    monkeypatch.setattr(main.changes, "save_snapshot", slow)
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 504 and "NOT APPLIED" in r.text, r.text
+    assert _lock_freed(hung)
+    assert conn.sent == ["show running-config"] and not paths[0].exists()
+
+
+# ------------------------------------------- snapshot and change, one lock ---
+
+def test_nothing_gets_between_snapshot_and_change(pool, monkeypatch):
+    monkeypatch.setattr(transport, "LOCK_WAIT", 0.1)
+    b = Budget(10)
+    with pool.hold(_dev(), b):
+        assert pool.snapshot(_dev(), budget=b) == "ok show running-config"
+        with pytest.raises(DeviceBusy):
+            pool.run(_dev(), ["show clock"], budget=Budget(10))      # another call
+        pool.run(_dev(), ["clear x"], idempotent=False, budget=b)    # still ours after a nested call
+        with pytest.raises(DeviceBusy):
+            pool.run(_dev(), ["show clock"], budget=Budget(10))
+    assert pool.first.sent == ["show running-config", "clear x"]
+    pool.run(_dev(), ["show clock"], budget=Budget(10))              # released
+
+
+@pytest.mark.parametrize("answer", ["", "  \n", "% Invalid input detected at '^' marker.",
+                                    "        ^\nError: Unrecognized command found at '^' position."])
+def test_an_error_is_not_a_snapshot(pool, monkeypatch, answer):
+    monkeypatch.setattr(pool.first, "send_command", lambda cmd, **kw: answer)
+    with pytest.raises(RuntimeError, match="show running-config"):
+        pool.snapshot(_dev())
+
+
+def test_a_long_config_with_a_percent_line_is_a_snapshot(pool, monkeypatch):
+    cfg = "hostname r1\nbanner motd\n% keep out\n!\ninterface Loopback0\n!\nend"
+    monkeypatch.setattr(pool.first, "send_command", lambda cmd, **kw: cfg)
+    assert pool.snapshot(_dev()) == cfg
+
+
+def test_failed_snapshot_command_applies_nothing(pool):
+    """run() turns a command that failed twice into output text; saved as a
+    snapshot, that would be a rollback base with an error message in it."""
+    main.pool = pool
+    code = _staged("/propose_change", json={"device": "r1", "config": "interface Loopback1"})
+    pool.first.fail = pool.fresh.fail = 1
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 502 and "NOT APPLIED" in r.text and "still staged" in r.text, r.text
+    assert "after reconnect+retry" in r.text
+    assert any(x["code"] == code for x in main.changes.list())
+
+
+def test_wrong_credentials_at_confirm_use_up_the_change(pool, monkeypatch):
+    def refuse(s):
+        raise transport.AuthError("AUTHENTICATION FAILED for 'r1'")
+    main.pool = pool
+    code = _staged("/propose_change", json={"device": "r1", "config": "interface Loopback1"})
+    monkeypatch.setattr(pool, "_open_or_raise", refuse)
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 401 and "NOT APPLIED" in r.text and "used up" in r.text, r.text
+
+
+@pytest.mark.parametrize("path, kw", [
+    ("/propose_change", {"json": {"device": "r1", "config": "interface Loopback1"}}),
+    ("/rollback_change", {"params": {"device": "r1"}}),
+])
+def test_unreachable_device_is_noticed_when_staging(monkeypatch, path, kw):
+    monkeypatch.setattr(main, "check_devices", lambda devs: {d.name: False for d in devs})
     before = len(main.changes.list())
-    for path, kw in [("/propose_change", {"json": {"device": "r1", "config": "interface Loopback1"}}),
-                     ("/rollback_change", {"params": {"device": "r1"}})]:
-        r = client.post(path, headers=H, **kw)
-        assert r.status_code == 504 and "Nothing was staged" in r.text and "code:" not in r.text, r.text
-        assert _lock_freed(hung)
-        hung.hang_on("running")
+    r = client.post(path, headers=H, **kw)
+    assert r.status_code == 502 and "Nothing was staged" in r.text and "Change ID:" not in r.text, r.text
     assert len(main.changes.list()) == before
-    assert "propose_timeout" in _audit_events()
+    assert "device_unreachable" in _audit_events()
 
 
 def test_a_session_freed_by_abort_is_reused_after_reconnect(hung):

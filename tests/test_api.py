@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end API test with a fake SSH pool (no real devices)."""
 import os, sys, tempfile
+from contextlib import contextmanager
 os.environ["WIREHAND_API_KEY"] = "k"
 os.environ["WIREHAND_DATA"] = tempfile.mkdtemp()
 inv = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
@@ -31,6 +32,9 @@ RUNNING = "interface Loopback0\n ipv4 address 1.1.1.1/32\ninterface GigabitEther
 
 class FakePool:
     def __init__(self): self.configured = []
+    @contextmanager
+    def hold(self, dev, budget): yield
+    def snapshot(self, dev, budget=None): return self.run(dev, [dev.platform.snapshot])[0][1]
     def run(self, dev, cmds, timeout=60, prompts="no", **kw):
         return [(c, RUNNING if "running" in c else f"out of {c} on {dev.name}") for c in cmds]
     def configure(self, dev, lines, commit, **kw):
@@ -38,6 +42,7 @@ class FakePool:
     def close_all(self): pass
 
 main.pool = FakePool()
+main.check_devices = lambda devs: {d.name: True for d in devs}   # 1.1.1.x is not reachable
 H = {"Authorization": "Bearer k"}
 c = TestClient(main.app)
 

@@ -26,7 +26,8 @@
 #                                            key by key, everything else is replaced.
 #                                            'containerlab' is never inherited.
 #   facts: [<command>, ...]                  required, what get_facts runs
-#   snapshot: <command> | null               required, saved before every change
+#   snapshot: <command> | null               required, saved by confirm_change before every
+#                                            change, and by create_snapshot
 #   session:
 #     enable: true|false                     call enable() when the device has a 'secret'
 #     prep: [<command>, ...]                 sent once when a session opens

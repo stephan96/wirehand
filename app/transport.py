@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import re
 import threading
 import time
 
@@ -79,6 +80,10 @@ MAX_PROMPT_ANSWERS = 3
 # How many sub-views a rejected line may leave before it counts as rejected
 # (VRP nests 3-4 deep at most: aaa -> authentication-scheme).
 MAX_VIEW_DEPTH = 8
+# A device that refuses the snapshot command answers with a line or two like
+# "% Invalid input detected", "Error: Unrecognized command" or "Command fail.".
+SNAPSHOT_ERROR = re.compile(r"^\s*(%|Error\b|Command fail|syntax error|unknown command)", re.I | re.M)
+SNAPSHOT_ERROR_MAX_LINES = 5     # longer output is a configuration, whatever its lines look like
 pending_prompt = platforms.pending_prompt   # re-exported: callers ask transport
 
 
@@ -99,6 +104,11 @@ class Budget:
     def elapsed(self) -> float:
         return time.monotonic() - self.started
 
+    def require(self) -> None:
+        """DeadlineExceeded unless there is time left to start another step."""
+        if self.left() < MIN_STEP:
+            raise DeadlineExceeded(f"deadline of {self.seconds:g}s reached")
+
     @property
     def device(self) -> str:
         return self.session.device.name if self.session else ""
@@ -108,10 +118,8 @@ def _step(budget: Budget | None, seconds: float) -> float:
     """Timeout for the next step: its own limit, but never past the deadline."""
     if budget is None:
         return seconds
-    left = budget.left()
-    if left < MIN_STEP:
-        raise DeadlineExceeded(f"deadline of {budget.seconds:g}s reached")
-    return min(seconds, left)
+    budget.require()
+    return min(seconds, budget.left())
 
 
 class _Session:
@@ -232,7 +240,11 @@ class Pool:
     @contextmanager
     def _locked(s: _Session, budget: Budget | None):
         """Hold the session's lock, waiting at most LOCK_WAIT for it. A call that
-        hangs on a device must not make every later call hang behind it."""
+        hangs on a device must not make every later call hang behind it.
+        Inside hold() the same call already has the lock and just carries on."""
+        if budget is not None and s.owner is budget:
+            yield
+            return
         wait = _step(budget, LOCK_WAIT)
         if not s.lock.acquire(timeout=wait):
             raise DeviceBusy(
@@ -248,6 +260,29 @@ class Pool:
             s.owner = None
             s.lock.release()
 
+    @contextmanager
+    def hold(self, device: Device, budget: Budget):
+        """Keep the device for several run() / configure() calls with this budget,
+        so that no other wirehand call gets in between. Connects first: what fails
+        here failed before anything was sent."""
+        s = self._get(device)
+        with self._locked(s, budget):
+            self._open_or_raise(s)
+            yield
+
+    def snapshot(self, device: Device, budget: Budget | None = None) -> str:
+        """The device's configuration, from the platform's snapshot command.
+        RuntimeError if that did not work: an error text must never be saved as
+        if it were the configuration."""
+        cmd = device.platform.snapshot
+        out = self.run(device, [cmd], budget=budget, strict=True)[0][1]
+        text = out.strip()
+        if not text:
+            raise RuntimeError(f"'{cmd}' on {device.name} returned nothing")
+        if len(text.splitlines()) <= SNAPSHOT_ERROR_MAX_LINES and SNAPSHOT_ERROR.search(text):
+            raise RuntimeError(f"{device.name} did not accept '{cmd}': {text}")
+        return out
+
     @staticmethod
     def abort(budget: Budget) -> None:
         """Force-close the connection the call with this budget is still using."""
@@ -259,7 +294,7 @@ class Pool:
 
     def run(self, device: Device, commands: list[str], timeout: int = CMD_TIMEOUT,
             prompts: str = "no", idempotent: bool = True,
-            budget: Budget | None = None) -> list[tuple[str, str]]:
+            budget: Budget | None = None, strict: bool = False) -> list[tuple[str, str]]:
         """Run exec-mode commands sequentially. Returns [(cmd, output)].
 
         `prompts` says what to do when a device answers with a question instead
@@ -272,6 +307,9 @@ class Pool:
         `idempotent=False` is for commands that change the device: a failed
         command is NOT retried (it may have run already) and raises
         OutcomeUnknown instead of turning into an error line in the output.
+
+        `strict=True` raises RuntimeError when a command failed twice, instead of
+        returning the error as that command's output.
 
         `budget` caps the lock wait and every step at the time left in the tool
         call's deadline; with none left, DeadlineExceeded is raised before the
@@ -313,6 +351,9 @@ class Pool:
                         conn = None
                         if isinstance(exc, DeadlineExceeded):
                             raise
+                        if strict:
+                            raise RuntimeError(f"'{cmd}' on {device.name} failed (after reconnect+retry): "
+                                               f"{type(exc).__name__}: {exc}") from exc
                         out = (f"[error running command (after reconnect+retry): "
                                f"{type(exc).__name__}: {exc}]")
                 results.append((cmd, out or ""))
