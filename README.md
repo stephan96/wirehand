@@ -13,6 +13,7 @@
   - [Tools](#tools)
 - [Key properties](#key-properties)
 - [Installation](#installation)
+  - [Installer](#installer)
   - [Quick start (git clone)](#quick-start-git-clone)
   - [Development install (tarball)](#development-install-tarball)
   - [Updating to a new version](#updating-to-a-new-version)
@@ -180,7 +181,45 @@ output together with the hint to use `filter`.
 Requirements: Docker + Compose on the machine that can reach your devices - for
 containerlab that is the clab host itself.
 
+### Installer
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/stephan96/wirehand/main/install.sh | bash
+```
+
+Run it as your normal user, not as root; it calls `sudo` where it needs to. It goes through
+the quick start below step by step and asks before every change:
+
+1. checks git, curl, Docker, Compose and qrencode (optional), and offers to install what is missing
+2. clones wirehand to `~/docker/wirehand` (or a folder of your choice)
+3. creates `.env` with a random API key, asks for the containerlab folder and the approval mode
+4. offers to install containerlab if it is missing (default: no)
+5. builds the image, sets up the approval codes (as a QR code, or as text without `qrencode`), starts wirehand
+6. checks `/health` and `list_devices`
+7. adds devices to the inventory, if you want
+
+Running it again is safe: existing settings are the defaults, the API key and the approval
+secret stay, and `.env` and `config/inventory.yaml` are backed up (`*.bak-<time>`) before they change. The
+backups contain credentials too; delete them when you no longer need them.
+
+In an existing clone every step also runs on its own, for example `./install.sh add-device`;
+`./install.sh --help` lists them. `WIREHAND_REF` selects another branch or tag (default `main`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/stephan96/wirehand/main/install.sh | WIREHAND_REF=<tag> bash
+```
+
+If Docker or containerlab is missing, the installer offers to install it, using
+[containerlab's setup script](https://github.com/srl-labs/containerlab/blob/main/utils/quick-setup.sh).
+If Docker is already installed, it is left alone.
+
+> **Warning:** be careful if this machine runs containers without Docker (Podman on RHEL, or
+> Kubernetes with the distribution's `containerd`): installing Docker removes those packages.
+> Answer "no" and install Docker yourself in that case.
+
 ### Quick start (git clone)
+
+The same by hand:
 
 ```bash
 mkdir -p ~/docker && cd ~/docker
@@ -358,6 +397,34 @@ automatic snapshot cleanup (see "Audit log & snapshots"). Behaviour changes:
 - `confirm_change` answers name the pre-change snapshot by name, with the `get_snapshot`
   call to read it, instead of a file path.
 
+**Upgrading to 0.7.0:** the configuration snapshot moves from `propose_change` /
+`rollback_change` to `confirm_change`, and there is a new tool, `create_snapshot`. What
+changes:
+
+- **`confirm_change` takes the snapshot**, right before it applies the change and without
+  letting another wirehand call in between. Before, every proposal left a snapshot behind,
+  also when it was never confirmed, and a snapshot could be up to 10 minutes older than
+  the change it belongs to.
+- **No snapshot, no change.** If connecting or the snapshot fails, `confirm_change` answers
+  `NOT APPLIED` (504 / 502, audit `confirm_not_sent`) and sends nothing. The change stays
+  staged under the same change ID; in totp mode it needs a **new** approval code. An error
+  message or empty output is no longer saved as if it were the configuration.
+- **`WIREHAND_DEADLINE_CONFIRM` now covers snapshot and change together** (still 60 s, so
+  the front-end timeout stays as it is). Raise both for devices with a long configuration
+  *and* a slow commit. `WIREHAND_DEADLINE_PROPOSE` is gone; remove it from `.env`.
+- **`propose_change` and `rollback_change` no longer log in to the device.** They only test
+  the SSH port (`WIREHAND_CHECK_TIMEOUT`, 2 s) and answer 502 if it does not respond. Wrong
+  credentials show up in `confirm_change` (401), which uses up the change ID.
+- **`create_snapshot(device, reason)`** saves the current configuration on demand.
+- Audit: new events `snapshot_saved`, `create_snapshot`, `confirm_not_sent` and
+  `device_unreachable`; `propose_timeout` is gone, and `propose_change` / `rollback_staged`
+  no longer have a `snapshot` field. Snapshots from older versions stay readable and keep
+  their status.
+- Toggle the tool server in Open WebUI so the model sees the new tool, and add
+  `create_snapshot` to your system prompt if it lists the tools.
+
+**Upgrading to 0.6.7:** adds the [installer](#installer). Nothing changes for existing setups.
+
 **Upgrading to 0.6.6:** fixes the `quit` lines 0.6.5 inserted into Huawei changes
 written without indentation. 0.6.5 guessed where a view starts from a list of
 command patterns (`close_views.openers`). The list matched interface commands such as
@@ -394,32 +461,6 @@ committed/saved and reported `APPLIED` - in mmi-mode the lines after a rejected
 - New keys `change.config_errors` and `change.close_views` in `config/platforms/`. If you keep your own copy of
   `config/platforms/`, take the new `huawei.yaml` and `huawei_vrpv8.yaml` - without the
   keys the old behaviour stays.
-
-**Upgrading to 0.7.0:** the configuration snapshot moves from `propose_change` /
-`rollback_change` to `confirm_change`, and there is a new tool, `create_snapshot`. What
-changes:
-
-- **`confirm_change` takes the snapshot**, right before it applies the change and without
-  letting another wirehand call in between. Before, every proposal left a snapshot behind,
-  also when it was never confirmed, and a snapshot could be up to 10 minutes older than
-  the change it belongs to.
-- **No snapshot, no change.** If connecting or the snapshot fails, `confirm_change` answers
-  `NOT APPLIED` (504 / 502, audit `confirm_not_sent`) and sends nothing. The change stays
-  staged under the same change ID; in totp mode it needs a **new** approval code. An error
-  message or empty output is no longer saved as if it were the configuration.
-- **`WIREHAND_DEADLINE_CONFIRM` now covers snapshot and change together** (still 60 s, so
-  the front-end timeout stays as it is). Raise both for devices with a long configuration
-  *and* a slow commit. `WIREHAND_DEADLINE_PROPOSE` is gone; remove it from `.env`.
-- **`propose_change` and `rollback_change` no longer log in to the device.** They only test
-  the SSH port (`WIREHAND_CHECK_TIMEOUT`, 2 s) and answer 502 if it does not respond. Wrong
-  credentials show up in `confirm_change` (401), which uses up the change ID.
-- **`create_snapshot(device, reason)`** saves the current configuration on demand.
-- Audit: new events `snapshot_saved`, `create_snapshot`, `confirm_not_sent` and
-  `device_unreachable`; `propose_timeout` is gone, and `propose_change` / `rollback_staged`
-  no longer have a `snapshot` field. Snapshots from older versions stay readable and keep
-  their status.
-- Toggle the tool server in Open WebUI so the model sees the new tool, and add
-  `create_snapshot` to your system prompt if it lists the tools.
 
 **Open WebUI caches the tool description: after an update, toggle the tool-server entry
 off/on (or re-add it) so the model sees the new tool descriptions.**
@@ -1381,7 +1422,7 @@ changes with age).
 
 ```bash
 pip install -r requirements.txt pytest httpx
-python -m pytest tests/                  # read path, platform files, approval codes, device prompts, containerlab discovery, timeouts, snapshots
+python -m pytest tests/                  # read path, platform files, approval codes, device prompts, containerlab discovery, timeouts, snapshots, installer
 PYTHONPATH=. python tests/test_api.py    # full propose/confirm/rollback/approval flow against a fake pool
 ```
 

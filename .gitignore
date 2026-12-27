@@ -3,4 +3,6 @@ data/
 __pycache__/
 .env.*
 config/inventory.yaml
+config/inventory.yaml.*
+!config/inventory.yaml.example
 config/safety/local/
