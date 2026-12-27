@@ -2,7 +2,7 @@
 
 *LLM-driven network operations, with human approval for every change.*
 
-**Version:** 0.6.6 · **License:** [Apache-2.0](LICENSE)
+**Version:** 0.6.7 · **License:** [Apache-2.0](LICENSE)
 
 ## Contents
 
@@ -13,6 +13,7 @@
   - [Tools](#tools)
 - [Key properties](#key-properties)
 - [Installation](#installation)
+  - [Installer](#installer)
   - [Quick start (git clone)](#quick-start-git-clone)
   - [Development install (tarball)](#development-install-tarball)
   - [Updating to a new version](#updating-to-a-new-version)
@@ -179,7 +180,45 @@ output together with the hint to use `filter`.
 Requirements: Docker + Compose on the machine that can reach your devices - for
 containerlab that is the clab host itself.
 
+### Installer
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/stephan96/wirehand/main/install.sh | bash
+```
+
+Run it as your normal user, not as root; it calls `sudo` where it needs to. It goes through
+the quick start below step by step and asks before every change:
+
+1. checks git, curl, Docker, Compose and qrencode (optional), and offers to install what is missing
+2. clones wirehand to `~/docker/wirehand` (or a folder of your choice)
+3. creates `.env` with a random API key, asks for the containerlab folder and the approval mode
+4. offers to install containerlab if it is missing (default: no)
+5. builds the image, sets up the approval codes (as a QR code, or as text without `qrencode`), starts wirehand
+6. checks `/health` and `list_devices`
+7. adds devices to the inventory, if you want
+
+Running it again is safe: existing settings are the defaults, the API key and the approval
+secret stay, and `.env` and `config/inventory.yaml` are backed up (`*.bak-<time>`) before they change. The
+backups contain credentials too; delete them when you no longer need them.
+
+In an existing clone every step also runs on its own, for example `./install.sh add-device`;
+`./install.sh --help` lists them. `WIREHAND_REF` selects another branch or tag (default `main`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/stephan96/wirehand/main/install.sh | WIREHAND_REF=<tag> bash
+```
+
+If Docker or containerlab is missing, the installer offers to install it, using
+[containerlab's setup script](https://github.com/srl-labs/containerlab/blob/main/utils/quick-setup.sh).
+If Docker is already installed, it is left alone.
+
+> **Warning:** be careful if this machine runs containers without Docker (Podman on RHEL, or
+> Kubernetes with the distribution's `containerd`): installing Docker removes those packages.
+> Answer "no" and install Docker yourself in that case.
+
 ### Quick start (git clone)
+
+The same by hand:
 
 ```bash
 mkdir -p ~/docker && cd ~/docker
@@ -356,6 +395,8 @@ automatic snapshot cleanup (see "Audit log & snapshots"). Behaviour changes:
   marked in `list_snapshots` and removed by the cleanup.
 - `confirm_change` answers name the pre-change snapshot by name, with the `get_snapshot`
   call to read it, instead of a file path.
+
+**Upgrading to 0.6.7:** adds the [installer](#installer). Nothing changes for existing setups.
 
 **Upgrading to 0.6.6:** fixes the `quit` lines 0.6.5 inserted into Huawei changes
 written without indentation. 0.6.5 guessed where a view starts from a list of
@@ -1347,7 +1388,7 @@ changes with age).
 
 ```bash
 pip install -r requirements.txt pytest httpx
-python -m pytest tests/                  # read path, platform files, approval codes, device prompts, containerlab discovery, timeouts, snapshots
+python -m pytest tests/                  # read path, platform files, approval codes, device prompts, containerlab discovery, timeouts, snapshots, installer
 PYTHONPATH=. python tests/test_api.py    # full propose/confirm/rollback/approval flow against a fake pool
 ```
 
