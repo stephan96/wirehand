@@ -301,6 +301,12 @@ def _rejected_text(dev, pc, exc: ConfigRejected) -> str:
                 f"with run_read that the configuration is unchanged before proposing again.")
     elif exc.state == "nothing":
         what = f"NOT APPLIED on {dev.name}: {head}. It was the first line; nothing was sent after it."
+    elif dev.platform.finish == "none":
+        what = (f"PARTIALLY APPLIED on {dev.name}: {head}. This device applies and saves every entry as "
+                f"soon as it is complete, so what the {len(sent)} line(s) before it completed IS ACTIVE "
+                f"AND SAVED; the unfinished entry was discarded and the lines after it were not sent. "
+                f"Tell the user, check the result with run_read, and propose a corrective change (or the "
+                f"missing lines) - {_before(dev, pc)}")
     else:
         what = (f"PARTIALLY APPLIED on {dev.name}: {head}. The {len(sent)} line(s) before it ARE ACTIVE "
                 f"in the running configuration but were NOT saved; the lines after it were not sent. "
@@ -728,7 +734,7 @@ def confirm_change(
         raise HTTPException(409, f"{exc} {_still_staged(dev, pc)}")
     except ConfigRejected as exc:
         audit("confirm_rejected", dev.name, code=pc.code, line=exc.index + 1, rejected=exc.line,
-              error=exc.error, state=exc.state)
+              error=exc.error, state=exc.state, saved=dev.platform.finish == "none")
         raise HTTPException(422, _rejected_text(dev, pc, exc))
     except OutcomeUnknown as exc:
         # Something went wrong after the change reached the device: it may or may

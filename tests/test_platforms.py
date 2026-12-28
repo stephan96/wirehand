@@ -270,7 +270,7 @@ def test_config_errors_load(tmp_path):
 
 @pytest.mark.parametrize("files, message", [
     ({"cisco_xr": CFG.replace("finish: commit", "finish: save").replace("  rollback_last: [rollback configuration last 1]\n", "  rollback_last: null\n").replace("containerlab:", CE + "containerlab:")},
-     "need change.finish: commit"),
+     "need change.finish: commit or none"),
     ({"cisco_xr": CFG.replace("containerlab:", "  config_errors: {patterns: []}\ncontainerlab:")}, "patterns must be a non-empty list"),
     ({"cisco_xr": CFG.replace("containerlab:", "  config_errors: {patterns: ['^E'], dirty_prompt: 'x'}\ncontainerlab:")},
      "list the discard commands"),
@@ -698,3 +698,64 @@ def test_rollback_in_config_needs_a_commit_rollback(tmp_path):
     cfg = CFG.replace("rollback_last: [rollback configuration last 1]", "rollback_last: null")
     with pytest.raises(PlatformError, match="rollback_in_config needs"):
         load_platforms(_tree(tmp_path, cisco_xr=cfg.replace("containerlab:", "  rollback_in_config: true\ncontainerlab:")))
+
+
+# --- platforms without a candidate: IOS-XE and FortiOS (#62) --------------------
+@pytest.mark.parametrize("dt, output, error", [
+    ("cisco_xe", "        ^\n% Invalid input detected at '^' marker.", True),
+    ("cisco_xe", "% Incomplete command.", True),
+    ("cisco_xe", "%Inconsistent address and mask", True),
+    ("cisco_xe", "Bad mask /24 for address 10.1.1.0", True),
+    ("cisco_xe", "% VRF NOSUCH not configured", True),
+    ("cisco_xe", "% Duplicate sequence number", True),
+    ("cisco_xe", "%No matching route to delete", False),
+    ("cisco_xe", "r1(config-if)#description % Invalid input", False),
+    ("fortinet", "invalid ip address\nvalue parse error before '999.1.1.1/32'\nCommand fail. Return code -8", True),
+    ("fortinet", "Unknown action 0", True),
+    ("fortinet", "new entry 'WHTEST1' added", False),
+    ("fortinet", "fg (x) # set comment \"Command fail. Return code 1\"", False),
+])
+def test_xe_and_fortios_recognise_rejected_lines(dt, output, error):
+    assert bool(platforms.get(dt).config_error(output)) == error
+
+
+def test_xe_rejected_line_is_not_saved(monkeypatch):
+    conn = CandidateConn(XR_LINES[2], XR_REJECT)
+    exc = _configure(monkeypatch, "cisco_xe", conn, XR_LINES)
+    assert exc.state == "partial" and conn.sent == XR_LINES[:3]     # no 'mtu', no save
+
+
+FG_REJECT = "set bogus x\ncommand parse error before 'bogus'\nCommand fail. Return code -61\n"
+FG_LINES = ["config firewall address", "edit A", "set subnet 192.0.2.1/32", "next", "edit B", "set bogus x", "end"]
+
+
+@pytest.mark.parametrize("lines, prompt, state", [
+    (FG_LINES, "fg #", "partial"),                       # A was saved by 'next'
+    (FG_LINES[:3] + FG_LINES[5:], "fg #", "discarded"),
+    (FG_LINES[:3] + FG_LINES[5:], "fg (A) #", "unverified"),
+])
+def test_fortios_rejected_line_discards_the_unfinished_entry(monkeypatch, lines, prompt, state):
+    conn = CandidateConn("set bogus x", FG_REJECT)
+    conn.find_prompt = lambda: prompt
+    exc = _configure(monkeypatch, "fortinet", conn, lines)
+    assert exc.state == state and "command parse error" in exc.error
+    # 'end' after the rejected line would have saved the entry without it
+    assert conn.sent == lines[:-1] + ["abort"] * 5
+
+
+def test_applied_by_needs_finish_none(tmp_path):
+    ce = "  config_errors: {patterns: ['^E'], applied_by: ['^next$']}\n"
+    with pytest.raises(PlatformError, match="applied_by only applies"):
+        load_platforms(_tree(tmp_path, cisco_xr=CFG.replace("containerlab:", ce + "containerlab:")))
+
+
+@pytest.mark.parametrize("lines, units", [
+    (["banner motd #", "hello", "there #", "hostname x"], [(0, 3), (3, 1)]),
+    (["banner motd ^C", "a", "^C", "x"], [(0, 3), (3, 1)]),
+    (["banner motd #one line#", "x"], [(0, 1), (1, 1)]),
+    (["banner motd #", "never closed"], [(0, 2)]),
+    (["interface Lo1", " description banner motd #"], [(0, 1), (1, 1)]),
+])
+def test_a_multi_line_banner_is_sent_in_one_go(lines, units):
+    transport = pytest.importorskip("app.transport")
+    assert [(i, len(u)) for i, u in transport._send_units(lines)] == units

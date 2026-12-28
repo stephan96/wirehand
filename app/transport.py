@@ -45,7 +45,9 @@ class ConfigRejected(RuntimeError):
       unverified  commit platform, nothing was committed, but throwing the lines away
                   could not be verified - the session was dropped
       nothing     save platform, the very first line was rejected
-      partial     save platform, the lines before `index` are ACTIVE (not saved)
+      partial     save platform: the lines before `index` are ACTIVE (not saved);
+                  finish none (FortiOS): the entries completed before `index` are
+                  ACTIVE and saved, the unfinished one was thrown away
     """
 
     def __init__(self, device: str, lines: list[str], index: int, error: str, output: str, state: str):
@@ -85,6 +87,72 @@ MAX_VIEW_DEPTH = 8
 SNAPSHOT_ERROR = re.compile(r"^\s*(%|Error\b|Command fail|syntax error|unknown command)", re.I | re.M)
 SNAPSHOT_ERROR_MAX_LINES = 5     # longer output is a configuration, whatever its lines look like
 pending_prompt = platforms.pending_prompt   # re-exported: callers ask transport
+
+
+# A device question ("... [confirm]") counts once the device has been quiet this long.
+QUESTION_QUIET = 1.0
+
+
+class _QuestionAsked(Exception):
+    """The device waits for an answer instead of finishing the command."""
+    def __init__(self, output: str):
+        super().__init__("the device asked a question")
+        self.output = output
+
+
+@contextmanager
+def _question_watch(conn, device_type: str, cmd: str):
+    """Raise _QuestionAsked as soon as the device waits for an answer to `cmd`.
+
+    send_command() only returns at the device's own prompt. A question that does
+    not look like one ("[confirm]", "(y/n)") let it wait until ReadTimeout (#63).
+    Adding the questions to its expect_string would search the whole output again
+    after every read, and end at a description that merely contains "[y/n]". So
+    this looks at what send_command() reads: only the end of it, only while the
+    device is quiet, and only at an unfinished line that is not our own echo."""
+    read = getattr(conn, "read_channel", None)
+    seen: list[str] = []
+    last_data = time.monotonic()
+
+    def watched() -> str:
+        nonlocal last_data
+        data = read()
+        if data:
+            # Netmiko puts back what it read past the echo and reads it again
+            if not (seen and seen[-1].endswith(data)):
+                seen.append(data)
+            last_data = time.monotonic()
+        elif seen and time.monotonic() - last_data >= QUESTION_QUIET:
+            tail = "".join(seen[-20:])[-400:].rstrip(" ")
+            if not tail.endswith(("\n", "\r", cmd.strip())) and pending_prompt(tail, device_type):
+                out = "".join(seen)
+                raise _QuestionAsked(out.rpartition(cmd.strip())[2] or out)
+            last_data = time.monotonic()        # no question: look again after the next pause
+        return data
+
+    conn.read_channel = watched
+    try:
+        yield
+    finally:
+        del conn.read_channel
+
+
+def _send_units(lines: list[str]) -> list[tuple[int, list[str]]]:
+    """Split a change into what is sent in one go: (index of the first line, lines).
+    That is one line each, except for a multi-line banner: the device shows no
+    prompt before its closing delimiter, so waiting for one after each line hangs."""
+    units: list[tuple[int, list[str]]] = []
+    i = 0
+    while i < len(lines):
+        end = i + 1
+        m = re.match(r"\s*banner\s+\S+\s+(\^C|\S)(.*)$", lines[i], re.I)
+        if m and m.group(1) not in m.group(2):
+            while end < len(lines) and m.group(1) not in lines[end]:
+                end += 1
+            end = min(end + 1, len(lines))
+        units.append((i, lines[i:end]))
+        i = end
+    return units
 
 
 class Budget:
@@ -369,7 +437,11 @@ class Pool:
 
     def _send(self, conn, device: Device, cmd: str, timeout: float, prompts: str,
               budget: Budget | None = None) -> str:
-        out = conn.send_command(cmd, read_timeout=timeout, strip_command=True) or ""
+        try:
+            with _question_watch(conn, device.device_type, cmd):
+                out = conn.send_command(cmd, read_timeout=timeout, strip_command=True) or ""
+        except _QuestionAsked as asked:
+            out = asked.output
         return self._settle(conn, device, out, timeout, prompts, budget)
 
     def _settle(self, conn, device: Device, out: str, timeout: float, prompts: str,
@@ -488,7 +560,7 @@ class Pool:
 
     def _config_checked(self, conn, s: _Session, device: Device, lines: list[str],
                         budget: Budget | None, t: float) -> tuple[str, str]:
-        """send_config_set one line at a time and stop at the first line the
+        """send_config_set one line (_send_units) at a time and stop at the first line the
         device rejects (change.config_errors.patterns). Netmiko's own
         error_pattern raises without the output, and a batch would carry on: in
         Huawei's mmi-mode the lines after a rejected 'interface Y' land in the
@@ -502,16 +574,16 @@ class Pool:
 
         Raises ConfigRejected after cleaning up: on a commit platform the
         candidate is discarded (change.config_errors.discard), on a save platform
-        nothing is saved. Either way the session is dropped - it may sit in a
+        nothing is saved, on FortiOS the unfinished entry is discarded. Either way the session is dropped - it may sit in a
         sub-view."""
         plat = device.platform
         out = ""
         notes: list[str] = []
         closes = 0
 
-        def send(line: str, first: bool = False) -> str:
+        def send(unit: list[str], first: bool = False) -> str:
             nonlocal out
-            part = conn.send_config_set([line], read_timeout=_step(budget, t),
+            part = conn.send_config_set(unit, read_timeout=_step(budget, t),
                                         enter_config_mode=first, exit_config_mode=False) or ""
             out += part
             return part
@@ -522,8 +594,9 @@ class Pool:
             system = plat.view_of(conn.find_prompt())
             if system is None:
                 log.warning("%s: system-view prompt not recognised, no fallback to parent views", device.name)
-        for i, ln in enumerate(lines):
-            part = send(ln, first=(i == 0 and system is None))
+        for i, unit in _send_units(lines):
+            ln = lines[i]
+            part = send(unit, first=(i == 0 and system is None))
             err = plat.config_error(part)
             left: list[str] = []
             while err is not None and system is not None and plat.retry_in_parent(part) \
@@ -531,10 +604,10 @@ class Pool:
                 view = plat.view_of(conn.find_prompt())
                 if view is None or view == system:
                     break
-                if plat.config_error(send(plat.close_cmd)):
+                if plat.config_error(send([plat.close_cmd])):
                     break
                 left.append(view)
-                part = send(ln)
+                part = send(unit)
                 err = plat.config_error(part)
             if left:
                 log.info("%s: line %d %r: left %s with %r", device.name, i + 1, ln, left, plat.close_cmd)
@@ -548,7 +621,9 @@ class Pool:
             if err is None:
                 continue
             log.warning("%s: line %d of %d rejected (%r): %s", device.name, i + 1, len(lines), ln, err)
-            if plat.finish == "commit":
+            if plat.finish == "save":
+                state = "partial" if i else "nothing"
+            else:
                 state = "unverified"
                 try:
                     for cmd in plat.discard:
@@ -559,8 +634,8 @@ class Pool:
                 except Exception as exc:
                     log.warning("%s: discarding the rejected change failed: %s: %s",
                                 device.name, type(exc).__name__, exc)
-            else:
-                state = "partial" if i else "nothing"
+                if plat.already_applied(lines[:i]):
+                    state = "partial"
             s.drop()
             raise ConfigRejected(device.name, lines, i, err, out, state)
         if not notes:

@@ -175,7 +175,8 @@ def snapshot_index(device: str) -> dict[str, SnapshotInfo]:
         elif partial:
             info.applied_seq, last = partial[-1]
             info.applied_ts = last.get("ts")
-            info.status = f"applied partially (line {last.get('line')} rejected, not saved)"
+            info.status = (f"applied partially (line {last.get('line')} rejected"
+                           f"{'' if last.get('saved') else ', not saved'})")
         elif names & {"confirm_unknown", "confirm_timeout"} or any(
                 r.get("event") == "confirm_rejected" and r.get("state") == "unverified" for _, r in seen):
             info.status = "outcome unknown"

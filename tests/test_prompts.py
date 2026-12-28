@@ -7,6 +7,10 @@ the ']' in '[Y/N]' is enough - so the command has not run, the session waits at
 the question, and wirehand used to report success anyway. Observed on Huawei
 VRPv8: rollback_change said "ROLLED BACK" while the device was still asking.
 """
+import time
+
+import pytest
+
 from app import platforms
 from app.platforms import pending_prompt
 
@@ -108,3 +112,60 @@ def test_settle_does_nothing_when_there_is_no_question():
     conn = FakeConn(asks=0)
     assert Pool.__new__(Pool)._settle(conn, _Dev(), XR_ROLLBACK_OK, 60, "yes") == XR_ROLLBACK_OK
     assert conn.sent == []
+
+
+# --- questions that do not look like a device prompt (#63) ----------------------
+class ReadingConn:
+    """send_command() that reads until the device prompt, like Netmiko's: the
+    device sends `chunks`, then stays quiet."""
+    def __init__(self, chunks):
+        self.chunks, self.answers = list(chunks), []
+
+    def read_channel(self):
+        return self.chunks.pop(0) if self.chunks else ""
+
+    def send_command(self, cmd, **kw):
+        out = ""
+        for _ in range(400):
+            out += self.read_channel()
+            if "r1#" in out:
+                return out
+            time.sleep(0.001)
+        raise TimeoutError("Pattern not detected: 'r1#' in output.")
+
+    def send_command_timing(self, cmd, **kw):
+        self.answers.append(cmd)
+        return "r1#"
+
+
+class _Ios:
+    name, device_type = "r1", "cisco_xe"
+
+
+def _send(monkeypatch, chunks, prompts, cmd="clear counters"):
+    transport = pytest.importorskip("app.transport")
+    monkeypatch.setattr(transport, "QUESTION_QUIET", 0.02)
+    conn = ReadingConn(chunks)
+    out = Pool.__new__(Pool)._send(conn, _Ios(), cmd, 5, prompts)
+    assert "read_channel" not in vars(conn), "the watch must be removed again"
+    return conn, out
+
+
+@pytest.mark.parametrize("prompts, answer", [("yes", "y"), ("no", "n")])
+def test_confirm_question_is_answered(monkeypatch, prompts, answer):
+    """An approved change goes ahead, the read path declines."""
+    # the question twice: Netmiko puts back what it read past the echo
+    conn, out = _send(monkeypatch, ["clear counters\n" + IOS_CLEAR, IOS_CLEAR], prompts)
+    assert out.count("[confirm]") == 1
+    assert conn.answers == [answer] and out.startswith("\nClear") and pending_prompt(out) is None
+
+
+@pytest.mark.parametrize("chunks, cmd", [
+    # a pause in the middle of the output, right after a line that looks like a question
+    (["show run\n", " description reload [confirm]\n"] + [""] * 60 + ["end\nr1#"], "show run"),
+    # a pause after the echo of a command that looks like one
+    (["show log | include [confirm]"] + [""] * 60 + ["\nr1#"], "show log | include [confirm]"),
+])
+def test_output_that_only_mentions_a_question_is_read_to_the_end(monkeypatch, chunks, cmd):
+    conn, out = _send(monkeypatch, chunks, "no", cmd)
+    assert conn.answers == [] and out.endswith("r1#")

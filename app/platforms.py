@@ -46,7 +46,7 @@ _KEYS = {
     "change": {"apply", "finish", "rollback_last", "balance_end", "refuse_in_config", "drop_trailing",
                "last_line_only", "config_errors", "close_views", "config_command", "rollback_in_config"},
     "refuse_in_config": {"reason", "patterns"},
-    "config_errors": {"patterns", "discard", "dirty_prompt", "verify", "hint"},
+    "config_errors": {"patterns", "discard", "dirty_prompt", "verify", "applied_by", "hint"},
     "verify": {"command", "clean"},
     "close_views": {"command", "retry_on", "view_prompt"},
     "containerlab": {"kinds"},
@@ -99,6 +99,9 @@ class Platform:
     # changes - a command, and what its output looks like when there are none.
     verify_cmd: str = ""
     clean_rx: re.Pattern[str] | None = None
+    # change.config_errors.applied_by (finish: none): lines that make what was sent
+    # so far active at once, e.g. FortiOS 'next' and 'end'.
+    applied_rx: tuple[re.Pattern[str], ...] = ()
     error_hint: str = ""
     # change.close_views: the command that leaves a sub-view; the device answers
     # that make the apply step leave a sub-view and send a rejected line again
@@ -191,6 +194,11 @@ class Platform:
         '[*vrp3-LoopBack1]' -> 'vrp3-LoopBack1', '[~vrp3]' -> 'vrp3'."""
         m = self.view_rx.search((prompt or "").strip()) if self.view_rx else None
         return m.group(1) if m else None
+
+    def already_applied(self, lines: list[str]) -> bool:
+        """Did `lines` make something active that discarding cannot take back
+        (change.config_errors.applied_by)?"""
+        return any(rx.search(ln.strip()) for ln in lines for rx in self.applied_rx)
 
     def config_error(self, output: str) -> str | None:
         """The first line of `output` in which the device rejected a config line
@@ -384,7 +392,7 @@ def _platform(dt: str, raw: dict, file: str, sources: tuple[str, ...],
             raise PlatformError(f"{file}: change.config_command only applies to change.apply: config_set")
         if not isinstance(config_command, str) or not config_command.strip():
             raise PlatformError(f"{file}: change.config_command must be a command, e.g. configure exclusive")
-    error_rx, discard, dirty, verify_cmd, clean_rx, hint = _config_errors(change, apply, finish, file)
+    config_errors = _config_errors(change, apply, finish, file)
     close_cmd, retry_rx, view_rx = "", (), None
     if "close_views" in change:
         where = f"{file}: change.close_views"
@@ -399,7 +407,7 @@ def _platform(dt: str, raw: dict, file: str, sources: tuple[str, ...],
             raise PlatformError(f"{where}.command '{close_cmd}' must also match change.drop_trailing "
                                 "or change.last_line_only - a close command the model puts at the "
                                 "end has to be dropped, the tool leaves config mode itself")
-        if not error_rx:
+        if not config_errors:
             raise PlatformError(f"{where} needs change.config_errors: a rejected line is only seen "
                                 "with it")
         retry_rx = _pattern_list(cv.get("retry_on"), f"{where}.retry_on")
@@ -422,18 +430,15 @@ def _platform(dt: str, raw: dict, file: str, sources: tuple[str, ...],
         enable=enable, prep=prep, apply=apply, finish=finish, rollback_last=rollback,
         balance_end=balance_end, refuse=refuse, refuse_reason=reason, drop_trailing=drop, last_line_only=last,
         comment_prefixes=prefixes, prompts=prompts, sources=sources,
-        error_rx=error_rx, discard=discard, dirty_prompt=dirty, error_hint=hint,
-        verify_cmd=verify_cmd, clean_rx=clean_rx,
         config_command=config_command.strip(), rollback_in_config=rollback_in_config,
-        close_cmd=close_cmd, retry_rx=retry_rx, view_rx=view_rx,
+        close_cmd=close_cmd, retry_rx=retry_rx, view_rx=view_rx, **config_errors,
     )
 
 
-def _config_errors(change: dict, apply: str, finish: str, file: str):
-    """change.config_errors -> (patterns, discard commands, dirty prompt,
-    verify command, clean pattern, hint)."""
+def _config_errors(change: dict, apply: str, finish: str, file: str) -> dict:
+    """change.config_errors -> the Platform fields it sets, {} without the key."""
     if "config_errors" not in change:
-        return (), (), None, "", None, ""
+        return {}
     where = f"{file}: change.config_errors"
     if apply != "config_set":
         raise PlatformError(f"{where} only applies to change.apply: config_set")
@@ -442,10 +447,13 @@ def _config_errors(change: dict, apply: str, finish: str, file: str):
     if not isinstance(pats, list) or not pats:
         raise PlatformError(f"{where}.patterns must be a non-empty list")
     error_rx = _pattern_list(pats, f"{where}.patterns")
-    if finish != "commit" and ({"discard", "dirty_prompt", "verify"} & set(ce)):
+    if finish == "save" and ({"discard", "dirty_prompt", "verify"} & set(ce)):
         raise PlatformError(f"{where}: discard, dirty_prompt and verify throw away an UNCOMMITTED change, "
-                            f"so they need change.finish: commit - with '{finish}' the lines are "
+                            f"so they need change.finish: commit or none - with '{finish}' the lines are "
                             "active as soon as they are sent")
+    if finish != "none" and "applied_by" in ce:
+        raise PlatformError(f"{where}.applied_by only applies to change.finish: none")
+    applied_rx = _pattern_list(ce.get("applied_by"), f"{where}.applied_by")
     discard = _str_list(ce.get("discard") or [], f"{where}.discard")
     dirty = None
     if ce.get("dirty_prompt") is not None:
@@ -465,7 +473,8 @@ def _config_errors(change: dict, apply: str, finish: str, file: str):
     hint = ce.get("hint", "")
     if not isinstance(hint, str):
         raise PlatformError(f"{where}.hint must be a string")
-    return error_rx, discard, dirty, verify_cmd, clean, " ".join(hint.split())
+    return {"error_rx": error_rx, "discard": discard, "dirty_prompt": dirty, "verify_cmd": verify_cmd,
+            "clean_rx": clean, "applied_rx": applied_rx, "error_hint": " ".join(hint.split())}
 
 
 def _kinds(raw: dict, file: str) -> dict[str, tuple[str, str] | None]:
