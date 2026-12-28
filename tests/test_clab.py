@@ -4,6 +4,7 @@ import json, os, tempfile
 from pathlib import Path
 from app import clab
 from app.inventory import Inventory
+from fakes import LiveChannel
 
 ANS = """all:
   children:
@@ -100,7 +101,7 @@ def test_retry_once_after_dead_session(monkeypatch, tmp_path):
     calls = {"n": 0}
     class FakeConn:
         def __init__(self, fail_first): self.fail_first = fail_first
-        def is_alive(self): return True
+        remote_conn = LiveChannel()
         def send_command(self, cmd, **kw):
             calls["n"] += 1
             if self.fail_first and calls["n"] == 1:
@@ -139,7 +140,7 @@ def test_corrected_password_retires_pooled_session(monkeypatch):
     opened = []
     class FakeConn:
         def __init__(self, pw): self.pw = pw
-        def is_alive(self): return True
+        remote_conn = LiveChannel()
         def send_command(self, cmd, **kw): return f"ok {cmd}"
         def disconnect(self): pass
         def find_prompt(self): return "#"
@@ -180,7 +181,7 @@ def test_unchanged_device_keeps_pooled_session(monkeypatch):
     from app.inventory import Device
     opened = []
     class FakeConn:
-        def is_alive(self): return True
+        remote_conn = LiveChannel()
         def send_command(self, cmd, **kw): return f"ok {cmd}"
         def disconnect(self): pass
         def find_prompt(self): return "#"

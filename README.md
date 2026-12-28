@@ -2,7 +2,7 @@
 
 *LLM-driven network operations, with human approval for every change.*
 
-**Version:** 0.7.0 · **License:** [Apache-2.0](LICENSE)
+**Version:** 0.7.1 · **License:** [Apache-2.0](LICENSE)
 
 ## Contents
 
@@ -108,7 +108,7 @@ https://github.com/user-attachments/assets/fca9ff9b-2d4a-4be0-83f1-4882bda2c31c
 
 ### Overview
 
-![wirehand high-level view](wirehand_high_level_view_v0.2.png)
+![wirehand high-level view](wirehand_high_level_view_v0.4.png)
 
 1. **LLM & Orchestration:** The user chats in Open WebUI. The model (local LLM
    served by ollama or optionally a Cloud LLM) decides to call a wirehand tool, which Open WebUI sends over HTTP.
@@ -396,6 +396,35 @@ automatic snapshot cleanup (see "Audit log & snapshots"). Behaviour changes:
   marked in `list_snapshots` and removed by the cleanup.
 - `confirm_change` answers name the pre-change snapshot by name, with the `get_snapshot`
   call to read it, instead of a file path.
+
+**Upgrading to 0.7.1:** bug fixes.
+
+- **Junos: `rollback_change` works** (issue #57). It waited for the operational prompt after
+  `configure`, timed out and ended in `OUTCOME UNKNOWN`. The rollback now runs in
+  configuration mode and is committed like any other change.
+- **Junos: changes use `configure exclusive`.** Uncommitted lines are discarded when the
+  session ends, even if the connection breaks. While another user has uncommitted
+  changes, Junos refuses it: `confirm_change` answers 409 `DEVICE BUSY`, nothing is sent
+  and the change stays staged.
+- **IOS-XR and Junos: a rejected line stops the change** (issue #58). Before, the
+  remaining lines were committed and reported as `APPLIED`. Now `confirm_change` answers
+  422 `NOT APPLIED`, names the line and discards the candidate (see "Rejected config
+  lines").
+- **IOS-XE and FortiOS: the same check** (issue #62). These devices have no candidate, so
+  the answer can be `PARTIALLY APPLIED`: on IOS-XE the lines before the rejected one are
+  active but not saved, on FortiOS the entries completed before it are active and saved.
+  IOS, NX-OS and EOS do not detect rejected lines yet: read the device output below
+  `APPLIED` there.
+- **Commands that ask `[confirm]` are answered** (issue #63), e.g. `clear counters` on
+  IOS-XE and IOS-XR. Before, they ended in `OUTCOME UNKNOWN` after 45 s. The read path
+  still declines such a question.
+- **Reusing a session sends nothing to the device** (issue #59). The NUL byte Netmiko's
+  `is_alive()` writes made FortiGate reads on an open session time out first (~13 s), and a `mode='exec'`
+  change on an open session end in `OUTCOME UNKNOWN`.
+- New keys in `config/platforms/`: `change.config_command`, `change.rollback_in_config`,
+  `change.config_errors.verify` and `change.config_errors.applied_by`. If you keep your own copy of the directory, take the new
+  `cisco_xr.yaml`, `cisco_xe.yaml`, `juniper_junos.yaml` and `fortinet.yaml` - with the old
+  ones #57, #58 and #62 stay.
 
 **Upgrading to 0.7.0:** the configuration snapshot moves from `propose_change` /
 `rollback_change` to `confirm_change`, and there is a new tool, `create_snapshot`. What
@@ -720,10 +749,12 @@ rejected when the inventory loads, and every file needs its counterpart in
 | `change.apply` | `config_set` (Netmiko config mode) or `shell` (each line is a command) |
 | `change.finish` | after `config_set`: `commit`, `save`, or `none` (FortiOS blocks close themselves) |
 | `change.rollback_last` | native rollback of the last commit, or `null` (`rollback_change` returns the snapshot of the last applied change) |
+| `change.rollback_in_config` | `true`: `rollback_last` runs in config mode and is then committed (Junos), instead of in exec mode |
+| `change.config_command` | the command that enters config mode, if not the Netmiko driver's default (Junos: `configure exclusive`) |
 | `change.balance_end` | append missing `end` lines to open `config` blocks (FortiOS) |
 | `change.drop_trailing` | trailing lines dropped from a config change (`end`, `return`, `exit`) - the tool leaves config mode itself, and the preview names what was dropped |
 | `change.last_line_only` | lines that are dropped at the end like `drop_trailing`, but refused anywhere else (`end`, `return`: in the middle they leave config mode with the change uncommitted) |
-| `change.config_errors` | how the device reports a rejected config line (`patterns`), and on commit platforms how the uncommitted change is thrown away (`discard`, verified with `dirty_prompt`); `hint` is shown to the model. See "Rejected config lines" |
+| `change.config_errors` | how the device reports a rejected config line (`patterns`), and on commit platforms how the uncommitted change is thrown away (`discard`, verified with `dirty_prompt`, or with `verify`: a `command` whose output must match `clean`); `applied_by` lists the lines that save what is complete so far (FortiOS `next`, `end`); `hint` is shown to the model. See "Rejected config lines" |
 | `change.close_views` | the command that leaves a sub-view (`command: quit`), the device answers after which a rejected line is sent again in the parent view (`retry_on`), and the config-mode prompt with the view as group 1 (`view_prompt`). `propose_change` inserts the command into indented changes, `confirm_change` sends it where the device rejects a line inside a sub-view. Needs `config_errors`. See "Missing quit lines" |
 | `change.refuse_in_config` | lines a config change must not contain (they leave config mode, commit or reboot), with the reason shown to the model |
 | `prompts` | device questions and the answers to them; shared ones in `common.yaml` |
@@ -1012,7 +1043,7 @@ Set per device type by `change.*` in `config/platforms/`:
 
 | device_type | Change path | Rollback |
 |---|---|---|
-| cisco_xr, huawei_vrpv8, juniper_junos | config-set + commit | native (`rollback configuration last 1`), staged + confirmed; VRP needs `mmi-mode` (see below) |
+| cisco_xr, huawei_vrpv8, juniper_junos | config-set + commit | native (`rollback configuration last 1`; Junos: `rollback 1` + commit), staged + confirmed; VRP needs `mmi-mode` (see below) |
 | cisco_ios/xe/nxos, arista_eos, huawei (VRP5) | config-set + save | snapshot of last applied change -> corrective change |
 | fortinet | config-set (persists immediately) | snapshot of last applied change |
 | linux | commands run sequentially as the login user | none, and no snapshots - include backups in the change (`sudo cp x x.bak`) |
@@ -1034,7 +1065,12 @@ in `[Y/N]` is enough - so the command has **not** run, the session sits at the q
 and the next command becomes its answer. Until 0.5.1 wirehand reported "ROLLED BACK" for
 exactly this, while the device had rolled back nothing.
 
-Two things prevent it now. Sessions to VRP devices open with **`mmi-mode enable`**
+The opposite happens with a question that does not look like a prompt, such as
+`[confirm]` on IOS: `send_command` waits for the real prompt until it times out. So
+wirehand looks at the output while it is being read: when the device is quiet for a second
+and the last, unfinished line is a known question, the question is answered.
+
+Two things prevent the first case. Sessions to VRP devices open with **`mmi-mode enable`**
 (`session.prep` in `config/platforms/`) - Huawei's own switch for "a machine is typing", which stops
 the questions at the source. And any question that still appears is **answered**
 (`prompts` in `config/platforms/common.yaml`): `proceed` when a human has approved the operation via
@@ -1058,19 +1094,26 @@ Error[1]: Unrecognized command found at '^' position.
 [*vrp3-Ethernet3/0/0]ip address 1.1.1.2 255.255.255.0     <- lands on Ethernet3/0/0
 ```
 
-On platforms with `change.config_errors` (both Huawei files), wirehand therefore sends
+IOS-XR and Junos stay in the right place, but would commit the remaining lines without the
+rejected one. On platforms with `change.config_errors` (both Huawei files, `cisco_xr`,
+`cisco_xe`, `juniper_junos`, `fortinet`), wirehand therefore sends
 the lines **one at a time** and stops at the first output line that matches
 `config_errors.patterns`. It never commits or saves such a change:
 
 | Platform | What happens | `confirm_change` answers |
 |---|---|---|
 | huawei_vrpv8 | `clear configuration candidate`, then the prompt must show `[~...]` (nothing uncommitted) | 422 `NOT APPLIED` - device unchanged |
-| huawei_vrpv8, discard not verifiable | session dropped | 422 `NOT APPLIED ... could not verify` - check with `run_read` |
-| huawei (VRP5, no candidate) | not saved | 422 `PARTIALLY APPLIED` - the lines before it are active, a corrective change is needed |
+| cisco_xr | `clear` (after closing an open route-policy or set), then `show configuration` must be empty | 422 `NOT APPLIED` - device unchanged |
+| juniper_junos | `rollback 0`, then `show \| compare` must be empty | 422 `NOT APPLIED` - device unchanged |
+| these three, discard not verifiable | session dropped | 422 `NOT APPLIED ... could not verify` - check with `run_read` |
+| fortinet, no entry completed yet | `abort` for every open block, then the prompt must be back at the top level | 422 `NOT APPLIED` - device unchanged |
+| fortinet, after a `next`, `end` or `delete` | the unfinished entry is discarded with `abort` | 422 `PARTIALLY APPLIED` - what was completed before is active **and saved**, a corrective change is needed |
+| huawei (VRP5), cisco_xe (no candidate) | not saved | 422 `PARTIALLY APPLIED` - the lines before it are active, a corrective change is needed |
 
 The session is dropped in every case, the change ID is used up, and the audit log gets
 `confirm_rejected` with `line`, `rejected`, `error` and `state`. The answer includes
-`config_errors.hint`, which tells the model to check the line's syntax and view. A VRP5
+`config_errors.hint`, which tells the model to check the line's syntax and view. A multi-line
+`banner` is sent in one go, because the device shows no prompt inside it. A
 partial change counts as applied in `list_snapshots`, so its snapshot is the rollback base.
 
 #### Missing quit lines
@@ -1313,7 +1356,7 @@ Model: get_snapshot(device='xrd-test-xrd1', name='20261015-201502', filter='rout
 | STATUS | Meaning |
 |---|---|
 | `applied` / `applied (rollback)` | `confirm_change` applied it (a wrong approval code before does not matter) |
-| `applied partially (line N rejected, not saved)` | VRP5: the device rejected line N, the lines before it are active (see "Rejected config lines") |
+| `applied partially (line N rejected, not saved)` | VRP5, IOS-XE: the device rejected line N, the lines before it are active. FortiOS: without `not saved` - completed entries are active and saved (see "Rejected config lines") |
 | `outcome unknown` | `confirm_change` ran into a timeout or a broken connection after sending, or a rejected VRP8 change whose discard could not be verified; also while the change is being applied, or if wirehand was stopped during it |
 | `on demand` | saved by `create_snapshot`; belongs to no change and is never the rollback base |
 | `incomplete` | the device asked a question wirehand could not answer; nothing ran |
@@ -1403,6 +1446,7 @@ changes with age).
 | `confirm_change` returns 504 / 502 `NOT APPLIED ... still staged` | connecting to the device or saving its configuration snapshot failed; nothing was sent | fix what the answer names, then confirm again (totp: with a new code). If the configuration is just long, raise `WIREHAND_CMD_TIMEOUT` and `WIREHAND_DEADLINE_CONFIRM` (and the front-end's tool timeout with them) |
 | `propose_change` returns 502 `does not answer on its SSH port` | the device is down or not reachable from the wirehand host | `list_devices(check=true)`; propose again once it is up |
 | HTTP 409 `DEVICE BUSY` | another call (often one that timed out) still holds that device | wait a minute and retry; nothing was sent |
+| Junos: HTTP 409 `DEVICE BUSY ... refused configuration mode` | another user has uncommitted changes or holds the configuration exclusively | let them commit or discard (`rollback 0`), then confirm again; nothing was sent |
 | The model reports a timeout, wirehand's audit log shows the call succeeded | the front-end's tool timeout is shorter than wirehand's deadline | raise the front-end's tool timeout above 60 s (or above your `WIREHAND_DEADLINE_*`) |
 | `confirm_change` returns 503 with a setup hint | `WIREHAND_CONFIRM_MODE=totp` but no usable `WIREHAND_TOTP_SECRET` | generate one (`docker exec wirehand python -m app.approval --new`), put it in `.env`, `docker compose up -d` - or set `WIREHAND_CONFIRM_MODE=off` |
 | `confirm_change` returns 403 "approval code is not valid (right now)" | phone clock drift, or the model made the number up | compare `docker exec wirehand python -m app.approval` with your app; the change stays staged, just send a fresh code |

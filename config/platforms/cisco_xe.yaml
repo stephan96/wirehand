@@ -5,6 +5,21 @@ version: 1
 name: Cisco IOS-XE
 extends: cisco_ios
 
+change:
+  # How the device says it rejected a line, collected on C8000v 17.15 and CSR1000v
+  # 17.03. Only these messages: other '%' lines can be harmless, e.g. "%No matching
+  # route to delete". There is no candidate: the lines before the rejected one are
+  # active, but not saved.
+  config_errors:
+    patterns:
+      - '^\s*% ?(Invalid input|Incomplete command|Ambiguous command)'
+      - '^\s*% ?(Inconsistent address|Duplicate sequence|Failed to )'
+      - '^\s*% .+ (not configured|overlaps with )'
+      - '^\s*Bad mask '
+    hint: >-
+      Check the line's syntax and the submode it belongs to with run_read, e.g.
+      'show running-config interface X'.
+
 containerlab:
   kinds:
     cisco_csr1000v: {}

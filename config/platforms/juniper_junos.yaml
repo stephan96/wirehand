@@ -19,16 +19,38 @@ session:
 change:
   apply: config_set
   finish: commit
+  # A plain 'configure' edits a candidate that all users share, and what is left
+  # in it survives a broken connection. 'exclusive' keeps others out, and Junos
+  # discards uncommitted lines when the session ends, however it ends. Refused
+  # while another user has uncommitted changes (409 DEVICE BUSY, nothing sent).
+  config_command: configure exclusive
+  # 'rollback 1' only exists in configuration mode, where the prompt is '#'. The
+  # tool enters the mode, sends the command and commits, like for any change.
   rollback_last:
-    - configure
     - rollback 1
-    - commit and-quit
+  rollback_in_config: true
   balance_end: false
   # Closing lines models like to add. The tool leaves config mode itself, and on
   # a committing platform leaving with uncommitted changes makes the device ask
   # first - so a trailing exit/quit/top is dropped (the preview says so).
   drop_trailing:
     - '^(exit(\s+configuration-mode)?|quit|top)$'
+  # How the device says it rejected a line, collected on vJunos-router 26.2R1.7.
+  # Most errors come below a '^' marker with varying texts ("syntax error.",
+  # "invalid value ...", "'s' is ambiguous."), so the marker itself is matched and
+  # the message below it reported. "warning: statement not found" is not an error.
+  config_errors:
+    patterns:
+      - '^\s*\^\s*$'
+      - '^\s*(syntax )?error:'
+    # 'rollback' is only allowed at the top of the hierarchy ('edit' leaves it).
+    discard:
+      - top
+      - rollback 0
+    # Prints nothing when nothing is uncommitted.
+    verify:
+      command: show | compare
+      clean: '\A\s*\Z'
   # Matched against every line of a change made in configuration mode ('set ...'
   # statements). 'top'/'up'/'exit' only move within the hierarchy, so they are
   # allowed unless they carry one of the commands below.

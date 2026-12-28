@@ -5,6 +5,7 @@ import pytest
 
 from app import platforms
 from app.platforms import PlatformError, load_platforms, pending_prompt
+from fakes import LiveChannel
 
 
 def test_shipped_platform_directory_loads():
@@ -220,7 +221,7 @@ def test_configure_follows_the_platform_file(monkeypatch, device_type, calls):
 
     class FakeConn:
         def __init__(self): self.calls = []
-        def is_alive(self): return True
+        remote_conn = LiveChannel()
         def find_prompt(self): return "#"
         def config_mode(self): pass
         def send_command(self, cmd, **kw): self.calls.append("send_command"); return "ok"
@@ -228,13 +229,15 @@ def test_configure_follows_the_platform_file(monkeypatch, device_type, calls):
         def commit(self): self.calls.append("commit"); return "committed"
         def save_config(self): self.calls.append("save_config"); return "saved"
         def exit_config_mode(self): self.calls.append("exit_config_mode")
+        def check_config_mode(self): return True
         def disconnect(self): pass
     conn = FakeConn()
     monkeypatch.setattr(transport, "ConnectHandler", lambda **kw: conn)
     dev = Device(name="d", host="h", device_type=device_type, username="u", password="p")
     pool = transport.Pool()
     pool.configure(dev, ["line one"], commit=dev.platform.commits)
-    session_prep = len(dev.platform.prep)          # mmi-mode on Huawei goes through send_command
+    # mmi-mode (Huawei) and "configure exclusive" (Junos) go through send_command
+    session_prep = len(dev.platform.prep) + bool(dev.platform.config_command)
     assert conn.calls[session_prep:] == calls, conn.calls
 
 
@@ -267,7 +270,7 @@ def test_config_errors_load(tmp_path):
 
 @pytest.mark.parametrize("files, message", [
     ({"cisco_xr": CFG.replace("finish: commit", "finish: save").replace("  rollback_last: [rollback configuration last 1]\n", "  rollback_last: null\n").replace("containerlab:", CE + "containerlab:")},
-     "need change.finish: commit"),
+     "need change.finish: commit or none"),
     ({"cisco_xr": CFG.replace("containerlab:", "  config_errors: {patterns: []}\ncontainerlab:")}, "patterns must be a non-empty list"),
     ({"cisco_xr": CFG.replace("containerlab:", "  config_errors: {patterns: ['^E'], dirty_prompt: 'x'}\ncontainerlab:")},
      "list the discard commands"),
@@ -286,7 +289,7 @@ class RejectingConn:
     def __init__(self, bad: str, prompt_after_discard: str = "[~vrp3]"):
         self.bad, self.after = bad, prompt_after_discard
         self.calls, self.sent = [], []
-    def is_alive(self): return True
+    remote_conn = LiveChannel()
     def find_prompt(self): return self.after
     def config_mode(self): pass
     def send_command(self, cmd, **kw): return ""
@@ -459,7 +462,7 @@ class ViewConn:
 
     def __init__(self):
         self.view, self.sent, self.calls, self.dirty = [], [], [], False
-    def is_alive(self): return True
+    remote_conn = LiveChannel()
     def config_mode(self): self.calls.append("config_mode")
     def find_prompt(self): return "[" + "~*"[self.dirty] + "-".join(["vrp3"] + self.view) + "]"
     def send_command(self, cmd, **kw): return ""
@@ -573,3 +576,186 @@ def test_other_errors_do_not_leave_the_view(monkeypatch):
     with pytest.raises(transport.ConfigRejected):
         _apply(monkeypatch, ["interface LoopBack1", "ip address 1.1.1.1"], conn)
     assert "quit" not in conn.sent
+
+
+# --- commit platforms whose prompt does not show uncommitted changes (#57, #58) ---
+XR_REJECT = ("ipv4 address 999.1.1.1 255.255.255.255\n                    ^\n"
+             "% Invalid input detected at '^' marker.\nRP/0/RP0/CPU0:XRd2(config-if)#")
+JUNOS_REJECT = ("set interfaces lo0 unit 0 family inet address 999.1.1.1/32\n              ^\n"
+                "invalid value '999' in ip address: '999.1.1.1' at '999.1.1.1/32'\n\n[edit]\nadmin@vJunos1# ")
+XR_CLEAN = ("Mon Dec 28 11:36:19.977 UTC\n!! Building configuration...\n"
+            "!! IOS XR Configuration 24.2.2\nend\n")
+XR_DIRTY = XR_CLEAN.replace("end\n", "interface Loopback4242\n description X\n!\nend\n")
+
+
+@pytest.mark.parametrize("dt, output, error", [
+    ("cisco_xr", XR_REJECT, "% Invalid input detected at '^' marker."),
+    ("cisco_xr", "% Incomplete command.", "% Incomplete command."),
+    ("cisco_xr", '% Ambiguous command:  "i"', '% Ambiguous command:  "i"'),
+    ("cisco_xr", "RP/0/RP0/CPU0:r(config-if)#description % Invalid input", None),
+    ("cisco_xr", "% No such configuration item(s)", None),
+    ("juniper_junos", JUNOS_REJECT, "invalid value '999' in ip address: '999.1.1.1' at '999.1.1.1/32'"),
+    ("juniper_junos", "    ^\nsyntax error.", "syntax error."),
+    ("juniper_junos", "error: syntax error, expecting <data>: host-name", "error: syntax error, expecting <data>: host-name"),
+    ("juniper_junos", "warning: statement not found", None),
+    ("juniper_junos", "[edit]\nadmin@r# set system host-name error:", None),
+])
+def test_xr_and_junos_recognise_rejected_lines(dt, output, error):
+    assert platforms.get(dt).config_error(output) == error
+
+
+class CandidateConn:
+    """A device with a candidate configuration, reduced to what the change path
+    uses. The prompt depends on the mode; a command that waits for the wrong
+    prompt times out like Netmiko does."""
+    remote_conn = LiveChannel()
+
+    def __init__(self, bad="", reject="", shown="", refuse=""):
+        self.bad, self.reject, self.shown, self.refuse = bad, reject, shown, refuse
+        self.config, self.sent = False, []
+    def find_prompt(self): return "r1#" if self.config else "r1>"
+    def check_config_mode(self): return self.config
+    def config_mode(self): self.config = True
+    def send_command(self, cmd, expect_string=None, **kw):
+        self.sent.append(cmd)
+        if cmd.startswith("configure"):
+            if self.refuse:
+                return self.refuse
+            self.config = True
+            if expect_string is None:
+                raise TimeoutError("Pattern not detected: 'r1>' in output.")
+        return self.shown
+    def send_config_set(self, lines, **kw):
+        assert self.config or kw.get("enter_config_mode", True), "config line in exec mode"
+        self.config = True
+        self.sent += lines
+        return self.reject if self.bad in lines else f"{lines[0]}\nr1#"
+    def commit(self, **kw): self.sent.append("commit"); return "commit complete"
+    def exit_config_mode(self): self.config = False
+    def disconnect(self): pass
+
+
+XR_LINES = ["interface Loopback4242", " description X", " ipv4 address 999.1.1.1 255.255.255.255", " mtu 1500"]
+
+
+@pytest.mark.parametrize("shown, state", [(XR_CLEAN, "discarded"), (XR_DIRTY, "unverified"), ("", "unverified")])
+def test_xr_rejected_line_is_not_committed_but_discarded(monkeypatch, shown, state):
+    conn = CandidateConn(XR_LINES[2], XR_REJECT, shown)
+    exc = _configure(monkeypatch, "cisco_xr", conn, XR_LINES)
+    assert exc.state == state and exc.index == 2 and "Invalid input" in exc.error
+    assert conn.sent == XR_LINES[:3] + ["end-policy", "end-set", "clear", "show configuration"]
+
+
+@pytest.mark.parametrize("shown, state", [("", "discarded"), ("[edit system]\n+  host-name x;", "unverified")])
+def test_junos_rejected_line_is_not_committed_but_discarded(monkeypatch, shown, state):
+    lines = ["set system host-name x", "set bogus"]
+    conn = CandidateConn("set bogus", JUNOS_REJECT, shown)
+    exc = _configure(monkeypatch, "juniper_junos", conn, lines)
+    assert exc.state == state and exc.index == 1
+    assert conn.sent == ["configure exclusive", *lines, "top", "rollback 0", "show | compare"]
+
+
+def _junos(monkeypatch, conn):
+    """(pool, device) for a Junos device that answers through `conn`."""
+    transport = pytest.importorskip("app.transport")
+    from app.inventory import Device
+    monkeypatch.setattr(transport, "ConnectHandler", lambda **kw: conn)
+    return transport.Pool(), Device(name="r1", host="h", device_type="juniper_junos", username="u", password="p")
+
+
+def test_rollback_whose_commands_change_the_prompt(monkeypatch):
+    """Issue #57: 'configure' changes the prompt from '>' to '#'."""
+    conn = CandidateConn()
+    pool, dev = _junos(monkeypatch, conn)
+    assert dev.platform.rollback_in_config
+    pool.configure(dev, list(dev.platform.rollback_last), commit=True)
+    assert conn.sent == ["configure exclusive", "rollback 1", "commit"] and not conn.config
+
+
+def test_refused_config_mode_sends_nothing(monkeypatch):
+    transport = pytest.importorskip("app.transport")
+    conn = CandidateConn(refuse="error: configuration database modified")
+    pool, dev = _junos(monkeypatch, conn)
+    with pytest.raises(transport.DeviceBusy, match="configuration database modified"):
+        pool.configure(dev, ["set system host-name x"], commit=True)
+    assert conn.sent == ["configure exclusive"]
+
+
+@pytest.mark.parametrize("extra, message", [
+    ("  config_errors: {patterns: ['^E'], verify: {command: show, clean: x}}\n", "list the discard commands"),
+    ("  config_errors: {patterns: ['^E'], discard: [clear], verify: {clean: x}}\n", "verify.command must be"),
+    ("  config_errors: {patterns: ['^E'], discard: [clear], verify: {command: show}}\n", "verify.clean"),
+    ("  config_command: ''\n", "config_command must be a command"),
+    ("  rollback_in_config: 'yes'\n", "must be true or false"),
+])
+def test_candidate_keys_are_validated(tmp_path, extra, message):
+    with pytest.raises(PlatformError) as exc:
+        load_platforms(_tree(tmp_path, cisco_xr=CFG.replace("containerlab:", extra + "containerlab:")))
+    assert message in str(exc.value), str(exc.value)
+
+
+def test_rollback_in_config_needs_a_commit_rollback(tmp_path):
+    cfg = CFG.replace("rollback_last: [rollback configuration last 1]", "rollback_last: null")
+    with pytest.raises(PlatformError, match="rollback_in_config needs"):
+        load_platforms(_tree(tmp_path, cisco_xr=cfg.replace("containerlab:", "  rollback_in_config: true\ncontainerlab:")))
+
+
+# --- platforms without a candidate: IOS-XE and FortiOS (#62) --------------------
+@pytest.mark.parametrize("dt, output, error", [
+    ("cisco_xe", "        ^\n% Invalid input detected at '^' marker.", True),
+    ("cisco_xe", "% Incomplete command.", True),
+    ("cisco_xe", "%Inconsistent address and mask", True),
+    ("cisco_xe", "Bad mask /24 for address 10.1.1.0", True),
+    ("cisco_xe", "% VRF NOSUCH not configured", True),
+    ("cisco_xe", "% Duplicate sequence number", True),
+    ("cisco_xe", "%No matching route to delete", False),
+    ("cisco_xe", "r1(config-if)#description % Invalid input", False),
+    ("fortinet", "invalid ip address\nvalue parse error before '999.1.1.1/32'\nCommand fail. Return code -8", True),
+    ("fortinet", "Unknown action 0", True),
+    ("fortinet", "new entry 'WHTEST1' added", False),
+    ("fortinet", "fg (x) # set comment \"Command fail. Return code 1\"", False),
+])
+def test_xe_and_fortios_recognise_rejected_lines(dt, output, error):
+    assert bool(platforms.get(dt).config_error(output)) == error
+
+
+def test_xe_rejected_line_is_not_saved(monkeypatch):
+    conn = CandidateConn(XR_LINES[2], XR_REJECT)
+    exc = _configure(monkeypatch, "cisco_xe", conn, XR_LINES)
+    assert exc.state == "partial" and conn.sent == XR_LINES[:3]     # no 'mtu', no save
+
+
+FG_REJECT = "set bogus x\ncommand parse error before 'bogus'\nCommand fail. Return code -61\n"
+FG_LINES = ["config firewall address", "edit A", "set subnet 192.0.2.1/32", "next", "edit B", "set bogus x", "end"]
+
+
+@pytest.mark.parametrize("lines, prompt, state", [
+    (FG_LINES, "fg #", "partial"),                       # A was saved by 'next'
+    (FG_LINES[:3] + FG_LINES[5:], "fg #", "discarded"),
+    (FG_LINES[:3] + FG_LINES[5:], "fg (A) #", "unverified"),
+])
+def test_fortios_rejected_line_discards_the_unfinished_entry(monkeypatch, lines, prompt, state):
+    conn = CandidateConn("set bogus x", FG_REJECT)
+    conn.find_prompt = lambda: prompt
+    exc = _configure(monkeypatch, "fortinet", conn, lines)
+    assert exc.state == state and "command parse error" in exc.error
+    # 'end' after the rejected line would have saved the entry without it
+    assert conn.sent == lines[:-1] + ["abort"] * 5
+
+
+def test_applied_by_needs_finish_none(tmp_path):
+    ce = "  config_errors: {patterns: ['^E'], applied_by: ['^next$']}\n"
+    with pytest.raises(PlatformError, match="applied_by only applies"):
+        load_platforms(_tree(tmp_path, cisco_xr=CFG.replace("containerlab:", ce + "containerlab:")))
+
+
+@pytest.mark.parametrize("lines, units", [
+    (["banner motd #", "hello", "there #", "hostname x"], [(0, 3), (3, 1)]),
+    (["banner motd ^C", "a", "^C", "x"], [(0, 3), (3, 1)]),
+    (["banner motd #one line#", "x"], [(0, 1), (1, 1)]),
+    (["banner motd #", "never closed"], [(0, 2)]),
+    (["interface Lo1", " description banner motd #"], [(0, 1), (1, 1)]),
+])
+def test_a_multi_line_banner_is_sent_in_one_go(lines, units):
+    transport = pytest.importorskip("app.transport")
+    assert [(i, len(u)) for i, u in transport._send_units(lines)] == units

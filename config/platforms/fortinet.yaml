@@ -24,6 +24,23 @@ change:
   rollback_last: null
   # A block without its 'end' is never applied: missing ends are appended.
   balance_end: true
+  # How the device says it rejected a line, collected on FortiOS 7.6.7. The detail
+  # ("value parse error before ...") comes before "Command fail. Return code -8".
+  config_errors:
+    patterns:
+      - '^\s*(command|value) parse error before'
+      - '^\s*Command fail\. Return code'
+      - '^\s*Unknown action \d'
+    # 'abort' leaves one block without saving it, so there is one for each level a
+    # change can be nested. At the top level it is unknown, which does no harm.
+    discard: [abort, abort, abort, abort, abort]
+    # 'FG60F (address) #': still inside a block
+    dirty_prompt: '\)\s*[#$]$'
+    # These save what is complete so far. 'abort' does not take it back.
+    applied_by:
+      - '^(next|end|delete|purge|move|rename|clone)(\s|$)'
+    hint: >-
+      Check the names and values with run_read, e.g. 'show firewall address X'.
   # FortiOS has no config mode: every line runs at the top level, so these are
   # what a change could otherwise execute. 'config' and 'end' are how FortiOS
   # changes are written, so they are allowed here.
