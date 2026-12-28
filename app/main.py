@@ -111,7 +111,7 @@ def _prune_daily(stop: threading.Event) -> None:
 
 # Also the start of the description: Open WebUI shows that on mouse-over in the
 # chat's tool selection, so users see which version they are talking to.
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 app = FastAPI(
     title="wirehand",
@@ -306,9 +306,13 @@ def _rejected_text(dev, pc, exc: ConfigRejected) -> str:
                 f"in the running configuration but were NOT saved; the lines after it were not sent. "
                 f"Tell the user, and propose a corrective change (or the missing lines) - "
                 f"{_before(dev, pc)}")
-    parts = [what, f"The change ID {pc.code} is used up; fix the change and stage it again with "
-                   f"propose_change."]
-    if dev.platform.error_hint:
+    if pc.mode == "rollback":
+        parts = [what, f"The rollback did not run and the change ID {pc.code} is used up. Report the "
+                       f"device's error to the user."]
+    else:
+        parts = [what, f"The change ID {pc.code} is used up; fix the change and stage it again with "
+                       f"propose_change."]
+    if dev.platform.error_hint and pc.mode != "rollback":
         parts.append(f"Hint: {dev.platform.error_hint}")
     return " ".join(parts) + f"\n\n{truncate(exc.output, 4000)}"
 
@@ -682,6 +686,8 @@ def confirm_change(
             return apply(budget)
 
     def apply(budget):
+        if pc.mode == "rollback" and dev.platform.rollback_in_config:
+            return pool.configure(dev, pc.lines, commit=True, budget=budget)
         if pc.mode in ("exec", "rollback"):
             # prompts="yes": a human approved this operation, so a device that asks
             # "Continue? [Y/N]" gets its answer instead of stalling the session.
@@ -712,7 +718,11 @@ def confirm_change(
             f"{exc}\nNOT APPLIED. The change ID {pc.code} is used up: once the credentials are corrected, "
             f"stage the change again."))
     except DeviceBusy as exc:
-        # Nothing was sent: the change is staged again under the same change ID.
+        # Nothing was sent: the change is staged again under the same change ID. A
+        # snapshot taken before the device refused config mode belongs to no change.
+        if pc.snapshot_path:
+            changes.discard_snapshot(dev.name, Path(pc.snapshot_path))
+            pc.snapshot_path = ""
         changes.restore(pc)
         audit("device_busy", dev.name, tool="confirm_change", code=pc.code)
         raise HTTPException(409, f"{exc} {_still_staged(dev, pc)}")
@@ -794,7 +804,8 @@ def rollback_change(device: str = Query(..., description="Device name")) -> str:
     # it goes through the same two-stage gate (and the device's confirm mode) as any
     # other change instead of applying on a single call.
     _require_reachable(dev, "rollback_change")
-    preview = "Rollback commands (user/exec view):\n" + "\n".join(f"  > {c}" for c in cmds)
+    where = "configuration mode, then commit" if dev.platform.rollback_in_config else "user/exec view"
+    preview = f"Rollback commands ({where}):\n" + "\n".join(f"  > {c}" for c in cmds)
     pc = changes.create(dev.name, cmds, preview, mode="rollback")
     audit("rollback_staged", dev.name, code=pc.code, lines=cmds)
     return (

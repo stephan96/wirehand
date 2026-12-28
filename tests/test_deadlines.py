@@ -17,6 +17,7 @@ os.environ["WIREHAND_DATA"] = tempfile.mkdtemp()
 _inv = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
 _inv.write("""devices:
   r1: {host: 1.1.1.1, device_type: cisco_xr, username: u, password: p, access: rw}
+  j1: {host: 1.1.1.2, device_type: juniper_junos, username: u, password: p, access: rw}
 """)
 _inv.close()
 os.environ["WIREHAND_INVENTORY"] = _inv.name
@@ -28,6 +29,7 @@ for _m in list(sys.modules):
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import main, transport  # noqa: E402
+from fakes import LiveChannel  # noqa: E402
 from app.inventory import Device  # noqa: E402
 from app.transport import OutcomeUnknown, Pool  # noqa: E402
 
@@ -48,8 +50,7 @@ class FakeConn:
     def __init__(self, fail=0):
         self.fail, self.sent = fail, []
 
-    def is_alive(self):
-        return True
+    remote_conn = LiveChannel()
 
     def send_command(self, cmd, **kw):
         self.sent.append(cmd)
@@ -91,6 +92,29 @@ def test_read_path_reconnects_and_retries_once(pool):
     assert pool.connects == 1
 
 
+def test_reusing_a_session_sends_nothing_to_the_device(pool):
+    """Issue #59: Netmiko's is_alive() writes a NUL byte to the CLI, and FortiOS
+    then does not show the prompt the next command waits for."""
+    writes = []
+    pool.first.write_channel = writes.append
+    pool.first.is_alive = lambda: writes.append("is_alive")
+    pool.run(_dev(), ["show clock"])
+    pool.run(_dev(), ["clear counters"], prompts="yes", idempotent=False)
+    assert pool.first.sent == ["show clock", "clear counters"]
+    assert writes == [] and pool.connects == 0
+
+
+@pytest.mark.parametrize("dead", ["transport", "channel", "aborted"])
+def test_a_closed_session_is_reopened(pool, dead):
+    pool.first.remote_conn = LiveChannel(active=dead != "transport")
+    pool.first.remote_conn.closed = dead == "channel"
+    if dead == "aborted":
+        pool.first.remote_conn = None
+    # a change command: must reconnect BEFORE sending, there is no retry
+    pool.run(_dev(), ["clear counters"], prompts="yes", idempotent=False)
+    assert pool.connects == 1 and pool.first.sent == [] and pool.fresh.sent == ["clear counters"]
+
+
 def test_change_path_never_resends_a_command(pool):
     pool.first.fail = 1
     with pytest.raises(OutcomeUnknown, match="clear bgp"):
@@ -126,6 +150,8 @@ class RecordingPool:
 
     def configure(self, dev, lines, commit, **kw):
         self.calls.append(("configure", tuple(lines), False))
+        if isinstance(self.fail_change, Exception):
+            raise self.fail_change
         if self.fail_change:
             raise OutcomeUnknown(dev.name, "the configuration change", OSError("Socket is closed"))
         return "Commit complete"
@@ -153,6 +179,37 @@ def test_confirm_change_runs_rollback_without_retry():
     r = client.post("/confirm_change", params={"code": code}, headers=H)
     assert r.status_code == 200 and "ROLLED BACK" in r.text, r.text
     assert main.pool.calls[-1] == ("run", ("rollback configuration last 1",), False)
+
+
+def test_junos_rollback_runs_in_configuration_mode():
+    """Issue #57: rollback_last goes through the config path, which commits."""
+    main.pool = RecordingPool()
+    code = _staged("/rollback_change", params={"device": "j1"})
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 200 and r.text.startswith("ROLLED BACK"), r.text
+    assert main.pool.calls[-1] == ("configure", ("rollback 1",), False)
+
+
+def test_rejected_rollback_does_not_send_the_model_to_propose_change():
+    exc = transport.ConfigRejected("j1", ["rollback 1"], 0, "error: no such file", "out", "discarded")
+    main.pool = RecordingPool(fail_change=exc)
+    code = _staged("/rollback_change", params={"device": "j1"})
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 422 and "NOT APPLIED" in r.text and "error: no such file" in r.text
+    assert "propose_change" not in r.text
+
+
+def test_refused_config_mode_keeps_the_change_and_drops_its_snapshot():
+    """The device refused config mode after the snapshot was taken: nothing was
+    sent, so the snapshot must not stay behind as 'outcome unknown'."""
+    main.pool = RecordingPool(fail_change=transport.DeviceBusy("DEVICE BUSY: database modified."))
+    before = set(main.changes.list_snapshots("j1"))
+    code = _staged("/rollback_change", params={"device": "j1"})
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 409 and "still staged" in r.text, r.text
+    assert set(main.changes.list_snapshots("j1")) == before
+    main.pool = RecordingPool()
+    assert client.post("/confirm_change", params={"code": code}, headers=H).status_code == 200
 
 
 @pytest.mark.parametrize("staging", [

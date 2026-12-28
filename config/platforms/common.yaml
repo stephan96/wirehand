@@ -38,6 +38,10 @@
 #                                            mode), leave config mode and save, or
 #                                            nothing (the lines close their own blocks)
 #     rollback_last: [<command>, ...] | null native rollback of the last commit
+#     rollback_in_config: true|false         rollback_last runs in config mode and is then
+#                                            committed (Junos), not in exec mode
+#     config_command: <command>              enters config mode, instead of the Netmiko
+#                                            driver's default ('configure exclusive')
 #     balance_end: true|false                append missing 'end' lines for open
 #                                            'config ...' blocks (FortiOS)
 #     refuse_in_config:                      required with apply: config_set
@@ -58,6 +62,9 @@
 #                                            change away after a rejected line
 #       dirty_prompt: '<regex>'              prompt that still shows uncommitted changes
 #                                            after 'discard' (then it did not work)
+#       verify:                              the same check for a prompt that does not
+#         command: <command>                 show it: 'clean' must match the command's
+#         clean: '<regex>'                   output when nothing is uncommitted
 #       hint: <text>                         shown to the model with the error
 #     close_views:                           optional, apply: config_set only
 #       command: <word>                      leaves a sub-view ('quit'); must also match

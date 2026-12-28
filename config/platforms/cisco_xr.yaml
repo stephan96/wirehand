@@ -35,6 +35,26 @@ change:
   # uncommitted, XR asks whether to commit, and the session hangs at the question.
   last_line_only:
     - '^end$'
+  # How the device says it rejected a line, collected on XRd 24.2.2. Only these
+  # messages: other '%' lines can be harmless.
+  config_errors:
+    patterns:
+      - '^\s*% ?(Invalid input|Incomplete command|Ambiguous command)'
+    # 'clear' throws the uncommitted candidate away and returns to the top level,
+    # but is unknown inside a route-policy or a set. Those are closed first; outside
+    # of them the two end-... lines are rejected, which does no harm.
+    discard:
+      - end-policy
+      - end-set
+      - clear
+    # XR's prompt does not show uncommitted changes. With none, the header is
+    # directly followed by 'end'.
+    verify:
+      command: show configuration
+      clean: '(?m)^!! IOS XR Configuration[^\n]*\n+end\s*\Z'
+    hint: >-
+      Check the line's syntax and the submode it belongs to with run_read, e.g.
+      'show running-config interface X'.
   # Matched against every line of a config change. The CLI accepts any
   # unambiguous abbreviation, so a verb is its shortest distinctive prefix plus
   # [a-z]*; '(\s|$)' keeps config words that merely start the same way

@@ -44,9 +44,10 @@ _KEYS = {
                "comment_prefixes", "prompts", "containerlab"},
     "session": {"enable", "prep"},
     "change": {"apply", "finish", "rollback_last", "balance_end", "refuse_in_config", "drop_trailing",
-               "last_line_only", "config_errors", "close_views"},
+               "last_line_only", "config_errors", "close_views", "config_command", "rollback_in_config"},
     "refuse_in_config": {"reason", "patterns"},
-    "config_errors": {"patterns", "discard", "dirty_prompt", "hint"},
+    "config_errors": {"patterns", "discard", "dirty_prompt", "verify", "hint"},
+    "verify": {"command", "clean"},
     "close_views": {"command", "retry_on", "view_prompt"},
     "containerlab": {"kinds"},
     "prompt": {"pattern", "proceed", "abort", "note"},
@@ -94,6 +95,10 @@ class Platform:
     error_rx: tuple[re.Pattern[str], ...] = ()
     discard: tuple[str, ...] = ()
     dirty_prompt: re.Pattern[str] | None = None
+    # change.config_errors.verify: for devices whose prompt does not show uncommitted
+    # changes - a command, and what its output looks like when there are none.
+    verify_cmd: str = ""
+    clean_rx: re.Pattern[str] | None = None
     error_hint: str = ""
     # change.close_views: the command that leaves a sub-view; the device answers
     # that make the apply step leave a sub-view and send a rejected line again
@@ -101,6 +106,10 @@ class Platform:
     close_cmd: str = ""
     retry_rx: tuple[re.Pattern[str], ...] = ()
     view_rx: re.Pattern[str] | None = None
+    # change.config_command: enters config mode instead of the Netmiko driver's default.
+    config_command: str = ""
+    # change.rollback_in_config: rollback_last runs in config mode and is committed.
+    rollback_in_config: bool = False
 
     @property
     def shell(self) -> bool:
@@ -185,10 +194,14 @@ class Platform:
 
     def config_error(self, output: str) -> str | None:
         """The first line of `output` in which the device rejected a config line
-        (change.config_errors.patterns), or None."""
-        for ln in (output or "").splitlines():
+        (change.config_errors.patterns), or None. A line with only the '^' marker
+        says nothing by itself: then the message below it is returned."""
+        lines = [ln.strip() for ln in (output or "").splitlines()]
+        for i, ln in enumerate((output or "").splitlines()):
             if any(rx.search(ln) for rx in self.error_rx):
-                return ln.strip()
+                if lines[i] == "^":
+                    return next(filter(None, lines[i + 1:]), "^")
+                return lines[i]
         return None
 
     def misplaced_lines(self, lines: list[str]) -> list[str]:
@@ -359,7 +372,19 @@ def _platform(dt: str, raw: dict, file: str, sources: tuple[str, ...],
     if rollback and finish == "none":
         raise PlatformError(f"{file}: change.rollback_last undoes a commit, but change.finish is "
                             "'none' - this platform has no commits to roll back")
-    error_rx, discard, dirty, hint = _config_errors(change, apply, finish, file)
+    rollback_in_config = change.get("rollback_in_config", False)
+    if not isinstance(rollback_in_config, bool):
+        raise PlatformError(f"{file}: change.rollback_in_config must be true or false")
+    if rollback_in_config and not (rollback and finish == "commit"):
+        raise PlatformError(f"{file}: change.rollback_in_config needs change.rollback_last and "
+                            "change.finish: commit - the rollback is loaded in config mode and committed")
+    config_command = change.get("config_command", "")
+    if "config_command" in change:
+        if apply != "config_set":
+            raise PlatformError(f"{file}: change.config_command only applies to change.apply: config_set")
+        if not isinstance(config_command, str) or not config_command.strip():
+            raise PlatformError(f"{file}: change.config_command must be a command, e.g. configure exclusive")
+    error_rx, discard, dirty, verify_cmd, clean_rx, hint = _config_errors(change, apply, finish, file)
     close_cmd, retry_rx, view_rx = "", (), None
     if "close_views" in change:
         where = f"{file}: change.close_views"
@@ -398,14 +423,17 @@ def _platform(dt: str, raw: dict, file: str, sources: tuple[str, ...],
         balance_end=balance_end, refuse=refuse, refuse_reason=reason, drop_trailing=drop, last_line_only=last,
         comment_prefixes=prefixes, prompts=prompts, sources=sources,
         error_rx=error_rx, discard=discard, dirty_prompt=dirty, error_hint=hint,
+        verify_cmd=verify_cmd, clean_rx=clean_rx,
+        config_command=config_command.strip(), rollback_in_config=rollback_in_config,
         close_cmd=close_cmd, retry_rx=retry_rx, view_rx=view_rx,
     )
 
 
 def _config_errors(change: dict, apply: str, finish: str, file: str):
-    """change.config_errors -> (patterns, discard commands, dirty prompt, hint)."""
+    """change.config_errors -> (patterns, discard commands, dirty prompt,
+    verify command, clean pattern, hint)."""
     if "config_errors" not in change:
-        return (), (), None, ""
+        return (), (), None, "", None, ""
     where = f"{file}: change.config_errors"
     if apply != "config_set":
         raise PlatformError(f"{where} only applies to change.apply: config_set")
@@ -414,8 +442,8 @@ def _config_errors(change: dict, apply: str, finish: str, file: str):
     if not isinstance(pats, list) or not pats:
         raise PlatformError(f"{where}.patterns must be a non-empty list")
     error_rx = _pattern_list(pats, f"{where}.patterns")
-    if finish != "commit" and ({"discard", "dirty_prompt"} & set(ce)):
-        raise PlatformError(f"{where}: discard and dirty_prompt throw away an UNCOMMITTED change, "
+    if finish != "commit" and ({"discard", "dirty_prompt", "verify"} & set(ce)):
+        raise PlatformError(f"{where}: discard, dirty_prompt and verify throw away an UNCOMMITTED change, "
                             f"so they need change.finish: commit - with '{finish}' the lines are "
                             "active as soon as they are sent")
     discard = _str_list(ce.get("discard") or [], f"{where}.discard")
@@ -424,10 +452,20 @@ def _config_errors(change: dict, apply: str, finish: str, file: str):
         if not discard:
             raise PlatformError(f"{where}.dirty_prompt checks that 'discard' worked - list the discard commands")
         dirty = _compile(ce["dirty_prompt"], f"{where}.dirty_prompt")
+    verify_cmd, clean = "", None
+    if ce.get("verify") is not None:
+        if not discard:
+            raise PlatformError(f"{where}.verify checks that 'discard' worked - list the discard commands")
+        verify = _keys(ce["verify"], "verify", f"{where}.verify")
+        verify_cmd = verify.get("command")
+        if not isinstance(verify_cmd, str) or not verify_cmd.strip():
+            raise PlatformError(f"{where}.verify.command must be a command that shows uncommitted changes")
+        verify_cmd = verify_cmd.strip()
+        clean = _compile(verify.get("clean"), f"{where}.verify.clean")
     hint = ce.get("hint", "")
     if not isinstance(hint, str):
         raise PlatformError(f"{where}.hint must be a string")
-    return error_rx, discard, dirty, " ".join(hint.split())
+    return error_rx, discard, dirty, verify_cmd, clean, " ".join(hint.split())
 
 
 def _kinds(raw: dict, file: str) -> dict[str, tuple[str, str] | None]:
