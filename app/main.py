@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """wirehand: SSH-backed device analysis & change tool for LLM front-ends.
 
-Exposed as an OpenAPI tool server. Register http://host.docker.internal:8110
+Exposed as an OpenAPI tool server. Register https://host.docker.internal:8110
 in Open WebUI (Admin -> Settings -> External Tools) and in Onyx (Actions ->
 OpenAPI schema). Auth: `Authorization: Bearer <WIREHAND_API_KEY>`.
 
@@ -76,7 +76,7 @@ async def lifespan(app: FastAPI):
     if approver.mode == "totp" and not login.configured:
         log.warning("confirm_change will REFUSE every change: %s", login.setup_hint())
     if approver.mode == "totp" and not approval_page.BASE_URL:
-        log.warning("WIREHAND_APPROVAL_URL is not set - tool answers cannot contain a working link to the approval page")
+        log.warning("WIREHAND_URL is not set - tool answers cannot contain a working link to the approval page")
     plats = platforms.registry()   # raises PlatformError -> startup fails, which is the point
     log.info("platforms: %s (%s)", plats.summary(), plats.path)
     rules = safety.rules()   # raises RuleError -> startup fails, which is the point

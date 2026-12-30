@@ -4,13 +4,13 @@
 # Runs with network_mode: host so it can reach the containerlab management bridge
 # (172.20.20.0/24 by default) - Docker isolates user-defined bridges from each other,
 # so a normal bridged container could NOT reach the lab nodes.
-# Front-ends on other machines use http://<this-host>:8110.
+# Front-ends on other machines use https://<this-host>:8110.
 #
 # Build with the host user's uid/gid so bind-mounted 600-files are readable:
 #   docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)
 # (not as a 'UID=... GID=... docker compose' prefix: bash/zsh mark UID read-only, and
 #  compose would silently fall back to the 1000 defaults below)
-# UVICORN workers MUST stay at 1: pending changes with their approvals, page logins and the SSH pool are in-process.
+# uvicorn workers (app/server.py) MUST stay at 1: pending changes with their approvals, page logins and the SSH pool are in-process.
 
 services:
   wirehand:
@@ -33,6 +33,7 @@ services:
       WIREHAND_SAFETY_RESCAN: "30"    # seconds between checks for edits in config/safety/
       WIREHAND_CLAB_DIR: /clab        # container-side path of the containerlab folder (mounted below)
       WIREHAND_CLAB_RESCAN: "30"      # seconds between checks for deployed/destroyed labs
+      WIREHAND_TLS_DIR: /app/config/tls               # optional own cert.pem + key.pem; without them a self-signed one is created
       WIREHAND_DATA: /app/data
       WIREHAND_IDLE_SECONDS: "300"
       # Timeouts, seconds - see "Timeouts and unknown outcomes" in the README.

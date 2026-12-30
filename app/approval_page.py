@@ -40,7 +40,7 @@ MAX_FORM_BYTES = 8192
 # ------------------------------------------------------------- page link ---
 
 def page_base_url(value: str) -> str:
-    """WIREHAND_APPROVAL_URL as 'scheme://host[:port]', or '' if it is unset or
+    """WIREHAND_URL as 'https://host[:port]', or '' if it is unset or
     unusable. A trailing '/approval' is tolerated; any other path is not, because
     the session cookie is limited to /approval."""
     value = value.strip().rstrip("/").removesuffix(PATH).rstrip("/")
@@ -48,18 +48,18 @@ def page_base_url(value: str) -> str:
         return ""
     try:
         url = urlsplit(value)
-        usable = (url.scheme in ("http", "https") and url.hostname and url.port != 0
+        usable = (url.scheme == "https" and url.hostname and url.port != 0
                   and value == f"{url.scheme}://{url.netloc}" and "@" not in url.netloc
                   and value.isascii() and value.isprintable() and " " not in value)
     except ValueError:
         usable = False
     if not usable:
-        log.warning("WIREHAND_APPROVAL_URL is ignored: it must look like http://<wirehand-host>:8110")
+        log.warning("WIREHAND_URL is ignored: it must look like https://<wirehand-host>:8110")
         return ""
     return value
 
 
-BASE_URL = page_base_url(os.environ.get("WIREHAND_APPROVAL_URL") or "")
+BASE_URL = page_base_url(os.environ.get("WIREHAND_URL") or "")
 
 
 def link(change_id: str) -> str:
@@ -68,8 +68,8 @@ def link(change_id: str) -> str:
     in the user's browser."""
     if BASE_URL:
         return f"{BASE_URL}{PATH}#{change_id}"
-    return (f"the page {PATH} on the wirehand host, usually http://<wirehand-host>:8110{PATH} "
-            f"(WIREHAND_APPROVAL_URL is not set, so wirehand does not know the exact address - do not guess it)")
+    return (f"the page {PATH} on the wirehand host, usually https://<wirehand-host>:8110{PATH} "
+            f"(WIREHAND_URL is not set, so wirehand does not know the exact address - do not guess it)")
 
 
 class ApiOnlyCORSMiddleware(CORSMiddleware):
@@ -130,7 +130,8 @@ def _page(body: str, status: int = 200) -> HTMLResponse:
 def _harden(response: Response, style: str = "'none'") -> Response:
     """Headers for everything the page sends: no scripts, no framing, no caching.
     The referrer policy must not be 'no-referrer': browsers then send 'Origin:
-    null' with a form, and _require_own_origin() would refuse it."""
+    null' with a form, and _require_own_origin() would refuse it. No HSTS: it
+    counts for the whole host, and would break an Open WebUI on plain HTTP there."""
     response.headers["Content-Security-Policy"] = (
         f"default-src 'none'; style-src {style}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
     response.headers["X-Frame-Options"] = "DENY"
@@ -217,7 +218,7 @@ def _require_own_origin(request: Request) -> None:
         return
     own = {f"{request.url.scheme}://{request.headers.get('host', '')}"}
     if BASE_URL:
-        own.add(BASE_URL)       # behind a TLS proxy the two differ
+        own.add(BASE_URL)       # behind a reverse proxy the two differ
     if origin.lower() not in {o.lower() for o in own}:
         raise HTTPException(403, "this form was not sent from the approval page")
 
@@ -266,8 +267,7 @@ def build_router(services: Callable[[], Services]) -> APIRouter:
         audit("approval_login", client=client, user=result.user)
         response = _harden(RedirectResponse(PATH, status_code=303))
         response.set_cookie(COOKIE, svc.sessions.create(result.user), max_age=svc.sessions.seconds, path=PATH,
-                            httponly=True, samesite="strict",
-                            secure=request.url.scheme == "https" or request.headers.get("origin", "").startswith("https:"))
+                            httponly=True, samesite="strict", secure=True)
         return response
 
     def checked_session(request: Request, form: dict) -> Session | None:

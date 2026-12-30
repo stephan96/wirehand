@@ -163,7 +163,7 @@ class Setup:
 
 
 PAGE_DIALOG = [("User name for the approval page", "stephan"), ("Password, at least", "correct horse"),
-               ("Repeat the password", "correct horse"), ("Address", "http://192.0.2.10:8110")]
+               ("Repeat the password", "correct horse"), ("Address", "https://192.0.2.10:8110")]
 
 
 def device_dialog(name="core-sw1", password="s3cret!%&", kind="cisco_ios", enable=None, access="rw"):
@@ -244,10 +244,10 @@ def test_up_creates_the_login_of_the_approval_page(wh):
     code, out = wh.run(["up"], [
         name, password, (repeat[0], "something else"),                                  # differ
         name, (password[0], "short"), (repeat[0], "short"),                             # refused by app.login
-        name, password, repeat, (url[0], "clab-host"), url])
+        name, password, repeat, (url[0], "http://192.0.2.10:8110"), url])
     assert code == 0, out
     values = wh.values()
-    assert values["WIREHAND_APPROVAL_USER"] == "stephan" and values["WIREHAND_APPROVAL_URL"] == url[1]
+    assert values["WIREHAND_APPROVAL_USER"] == "stephan" and values["WIREHAND_URL"] == url[1]
     assert values["WIREHAND_APPROVAL_PASSWORD_HASH"].startswith("scrypt:")
     for text in (wh.log.read_text(), wh.dotenv.read_text()):       # neither an argument nor stored
         assert password[1] not in text
@@ -256,7 +256,7 @@ def test_up_creates_the_login_of_the_approval_page(wh):
 def test_broken_inventory_is_not_started(wh):
     wh.configure(mode="off")
     wh.inventory.write_text("devices:\n  x: {host: 192.0.2.1}\n")
-    code, out = wh.run(["up"])
+    code, out = wh.run(["up"], [PAGE_DIALOG[-1]])         # the address matters without approval, too
     assert code == 1 and "missing required key" in out
     assert "compose up" not in wh.log.read_text()
 

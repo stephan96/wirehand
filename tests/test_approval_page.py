@@ -77,13 +77,13 @@ def app_state(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "login", LocalLogin(USER, HASH))
     monkeypatch.setattr(main, "secret", new_secret(), raising=False)
     monkeypatch.setattr(main, "approver", Approver(secret=main.secret, mode="totp"))
-    monkeypatch.setattr(approval_page, "BASE_URL", "http://clab.example:8110")
+    monkeypatch.setattr(approval_page, "BASE_URL", "https://clab.example:8110")
 
 
 @pytest.fixture
 def user():
     """The user's browser, logged in."""
-    browser = TestClient(main.app)
+    browser = TestClient(main.app, base_url="https://testserver")
     assert log_in(browser).status_code == 303
     return browser
 
@@ -145,7 +145,7 @@ def test_approval_of_a_counts_neither_for_b_nor_for_a_rollback(user):
 def test_reply_without_approval_applies_nothing(user):
     a = propose(CHANGE_A)
     r = confirm(a)
-    assert r.status_code == 403 and f"http://clab.example:8110/approval#{a}" in r.text, r.text
+    assert r.status_code == 403 and f"https://clab.example:8110/approval#{a}" in r.text, r.text
     assert "never ask for a 6-digit code" in r.text
     assert approve(user, a, otp()).status_code == 303                       # still staged
     assert confirm(a).status_code == 200
@@ -232,7 +232,7 @@ def test_device_without_approval(user):
 
 def test_nothing_is_shown_without_a_login():
     a = propose(CHANGE_A)
-    stranger = TestClient(main.app)
+    stranger = TestClient(main.app, base_url="https://testserver")
     for headers in ({}, API, {"Cookie": "wirehand_approval=guess"}):        # the API key is no login
         r = stranger.get("/approval", headers=headers)
         assert r.status_code == 401 and a not in r.text and "Gi0/0/0/3" not in r.text
@@ -248,7 +248,7 @@ def test_nothing_is_shown_without_a_login():
 def test_unusable_login_fails_closed(monkeypatch, name, password_hash):
     monkeypatch.setattr(main, "login", LocalLogin(name, password_hash))
     a = propose(CHANGE_A)
-    browser = TestClient(main.app)
+    browser = TestClient(main.app, base_url="https://testserver")
     assert log_in(browser).status_code == 503
     r = browser.get("/approval")
     assert r.status_code == 503 and "app.login --new" in r.text and a not in r.text
@@ -260,9 +260,8 @@ def test_unusable_login_fails_closed(monkeypatch, name, password_hash):
 
 def test_session_cookie_and_expiry(user, monkeypatch):
     cookie = log_in(TestClient(main.app)).headers["set-cookie"]
-    for part in ("HttpOnly", "SameSite=strict", "Path=/approval", "Max-Age=28800"):
+    for part in ("HttpOnly", "SameSite=strict", "Path=/approval", "Max-Age=28800", "Secure"):
         assert part in cookie, cookie
-    assert "Secure" not in cookie                                           # plain HTTP
     real = time.time()
     monkeypatch.setattr(login.time, "time", lambda: real + 28801)
     assert user.get("/approval").status_code == 401
@@ -275,7 +274,7 @@ def test_logout_ends_the_session_on_the_server(user):
 
 
 def test_failed_logins_are_limited_and_logged(monkeypatch):
-    browser = TestClient(main.app)
+    browser = TestClient(main.app, base_url="https://testserver")
     for attempt in range(login.MAX_FAILURES_PER_CLIENT):
         who = {"user": "nobody"} if attempt % 2 else {"password": "typed-by-mistake"}
         assert log_in(browser, **who).status_code == 401
@@ -304,11 +303,11 @@ def test_forms_need_the_token_and_their_own_origin(user):
     form = {"change": a, "otp": otp(), "csrf": "guess"}
     assert user.post("/approval/approve", data=form).status_code == 403
     form["csrf"] = csrf_token(user)
-    for origin in ("http://testserver:3000", "http://evil.example", "null"):
+    for origin in ("https://testserver:3000", "http://testserver", "http://evil.example", "null"):
         for path in ("login", "approve", "logout"):
             assert user.post(f"/approval/{path}", data=form, headers={"Origin": origin}).status_code == 403
     assert not main.changes.peek(a).approved
-    r = user.post("/approval/approve", data=form, headers={"Origin": "http://testserver"}, follow_redirects=False)
+    r = user.post("/approval/approve", data=form, headers={"Origin": "https://testserver"}, follow_redirects=False)
     assert r.status_code == 303 and main.changes.peek(a).approved
 
 
@@ -376,9 +375,9 @@ def test_page_is_no_tool():
 # ----------------------------------------------------- texts and links ---
 
 @pytest.mark.parametrize("value, want", [
-    ("http://clab:8110", "http://clab:8110"), ("https://wh.example/approval/", "https://wh.example"), ("", ""),
-    ("clab:8110", ""), ("javascript:alert(1)", ""), ("http://u:p@clab", ""), ("http://clab/sub", ""),
-    ("http://clab:99999", ""), ("http://clab?x=1", ""), ("http://a b", ""),
+    ("https://clab:8110", "https://clab:8110"), ("http://clab:8110", ""), ("https://wh.example/approval/", "https://wh.example"), ("", ""),
+    ("clab:8110", ""), ("javascript:alert(1)", ""), ("https://u:p@clab", ""), ("https://clab/sub", ""),
+    ("https://clab:99999", ""), ("https://clab?x=1", ""), ("https://a b", ""),
 ])
 def test_page_address_setting(value, want):
     assert approval_page.page_base_url(value) == want
@@ -389,8 +388,8 @@ def test_staging_answers_send_the_user_to_the_page(monkeypatch):
               model.post("/rollback_change", params={"device": "r1"}, headers=API)]
     for r in staged:
         code = change_id(r)
-        assert f"http://clab.example:8110/approval#{code}" in r.text and "STOP HERE" in r.text
+        assert f"https://clab.example:8110/approval#{code}" in r.text and "STOP HERE" in r.text
         assert f"confirm_change(code='{code}')" in r.text and "run_read" in r.text
     monkeypatch.setattr(approval_page, "BASE_URL", "")
     r = model.post("/propose_change", json=CHANGE_A, headers=API)
-    assert "WIREHAND_APPROVAL_URL is not set" in r.text
+    assert "WIREHAND_URL is not set" in r.text

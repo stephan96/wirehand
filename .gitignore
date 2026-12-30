@@ -6,3 +6,4 @@ config/inventory.yaml
 config/inventory.yaml.*
 !config/inventory.yaml.example
 config/safety/local/
+config/tls/

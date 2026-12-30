@@ -24,5 +24,5 @@ COPY --chown=appuser:appuser LICENSE NOTICE ./
 RUN mkdir -p /app/data /app/config && chown -R appuser:appuser /app
 USER appuser
 EXPOSE 8110
-HEALTHCHECK --interval=15s --timeout=5s --retries=5 CMD curl -sf http://localhost:8110/health || exit 1
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8110", "--workers", "1"]
+HEALTHCHECK --interval=15s --timeout=5s --retries=5 CMD curl -skf https://localhost:8110/health || exit 1
+CMD ["python", "-m", "app.server"]

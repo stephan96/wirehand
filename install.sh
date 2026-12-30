@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO_URL="https://github.com/stephan96/wirehand.git"
 CLAB_SETUP_URL="https://raw.githubusercontent.com/srl-labs/containerlab/main/utils/quick-setup.sh"
-BASE_URL="http://localhost:8110"       # port and container name are fixed in docker-compose.yml
+BASE_URL="https://localhost:8110"       # port and container name are fixed in docker-compose.yml
 PORT=8110
 CONTAINER=wirehand
 # Characters Docker Compose would interpret in .env instead of passing them on
@@ -486,18 +486,17 @@ setup_totp() {
     ask reply "Press Enter when it is in the app"
 }
 
-# The login of the approval page and the address the user's browser reaches it under
+# The login of the approval page
 setup_approval_page() {
     [[ $(env_get WIREHAND_CONFIRM_MODE) == off ]] && return 0
     if [[ -n $(env_get WIREHAND_APPROVAL_USER) && -n $(env_get WIREHAND_APPROVAL_PASSWORD_HASH) ]]; then
         ok "the login of the approval page is already set"
     else
         title "Approval page"
-        info "You approve changes at $BASE_URL/approval, outside the chat."
+        info "You approve changes on a web page (/approval), outside the chat."
         info "Choose a login for it. The password is stored as a hash only."
         create_page_login
     fi
-    [[ -n $(env_get WIREHAND_APPROVAL_URL) ]] || ask_page_url
 }
 
 create_page_login() {
@@ -519,15 +518,18 @@ create_page_login() {
     done
 }
 
-ask_page_url() {
+# The address clients use: for the link to the approval page and in the certificate
+setup_url() {
     local url
-    info "The chat links to the page. Which address does your browser reach this host under?"
+    [[ $(env_get WIREHAND_URL) == https://* ]] && return 0
+    title "Address"
+    info "Which address do your browser and your front-end reach this host under?"
     while true; do
-        ask url "Address" "http://$(uname -n):$PORT"
-        [[ $url =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$ || $url =~ ^https?://\[[A-Fa-f0-9:]+\](:[0-9]+)?/?$ ]] && break
-        warn "please enter it like http://192.0.2.10:$PORT"
+        ask url "Address" "https://$(uname -n):$PORT"
+        [[ $url =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ || $url =~ ^https://\[[A-Fa-f0-9:]+\](:[0-9]+)?/?$ ]] && break
+        warn "please enter it like https://192.0.2.10:$PORT"
     done
-    env_set WIREHAND_APPROVAL_URL "$url"
+    env_set WIREHAND_URL "$url"
 }
 
 step_up() {
@@ -537,20 +539,22 @@ step_up() {
         || die "the image build failed"
     setup_totp
     setup_approval_page
+    setup_url
     validate_inventory || die "wirehand would not start with this configuration (see above)"
     compose up -d || die "docker compose up failed"
 }
 
+# -k in the calls below: they only go to localhost, and the certificate may be self-signed.
 # api PATH - authenticated GET; the key goes through stdin, not the command line
 api() {
     printf 'Authorization: Bearer %s\n' "$(env_get WIREHAND_API_KEY)" \
-        | curl -fsS --noproxy '*' --max-time 60 -H @- "$BASE_URL$1"
+        | curl -kfsS --noproxy '*' --max-time 60 -H @- "$BASE_URL$1"
 }
 
 wait_healthy() {
     local _
     for _ in {1..30}; do
-        curl -fs --noproxy '*' --max-time 3 "$BASE_URL/health" >/dev/null 2>&1 && return 0
+        curl -kfs --noproxy '*' --max-time 3 "$BASE_URL/health" >/dev/null 2>&1 && return 0
         sleep 2
     done
     warn "no answer from $BASE_URL/health - last log lines:"
@@ -561,7 +565,7 @@ wait_healthy() {
 step_verify() {
     title "Local check"
     wait_healthy || die "wirehand did not start"
-    ok "health: $(curl -fsS --noproxy '*' "$BASE_URL/health")"
+    ok "health: $(curl -kfsS --noproxy '*' "$BASE_URL/health")"
     api "/list_devices?refresh=true" || die "list_devices failed"
     printf '\n'
     ok "wirehand answers and accepts the API key"
@@ -712,7 +716,7 @@ add_device() {
     api "/list_devices?check=true" || warn "list_devices failed"
     printf '\n'
     info "STATE only says whether the SSH port answers. This tests the login:"
-    info "  curl -s -H \"Authorization: Bearer \$(grep ^WIREHAND_API_KEY= $WH_DIR/.env | cut -d= -f2)\" \\"
+    info "  curl -sk -H \"Authorization: Bearer \$(grep ^WIREHAND_API_KEY= $WH_DIR/.env | cut -d= -f2)\" \\"
     info "       '$BASE_URL/get_facts?device=$name'"
 }
 
@@ -733,11 +737,16 @@ finish() {
     title "Done"
     cat <<EOT
    Folder        $WH_DIR
-   URL           http://<this-host>:$PORT   (listens on all interfaces)
+   URL           $(env_get WIREHAND_URL)   (listens on all interfaces, HTTPS only)
    API key       grep ^WIREHAND_API_KEY= $WH_DIR/.env
-   Approve       http://<this-host>:$PORT/approval   (bookmark it, do not rely on links in the chat)
+   Approve       $(env_get WIREHAND_URL)/approval   (bookmark it, do not rely on links in the chat)
    Add devices   $WH_DIR/install.sh add-device
    Logs          docker logs wirehand
+
+   Certificate   docker exec wirehand python -m app.tls > wirehand.crt
+
+   The certificate is self-signed unless you put your own into config/tls/. Browser and
+   front-end must trust it: https://github.com/stephan96/wirehand#https
 
    Next: register wirehand in your front-end (Open WebUI, Onyx) with the URL and the
    API key, and set the front-end's tool timeout above 60 s:

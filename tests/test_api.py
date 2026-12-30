@@ -182,7 +182,7 @@ from app.login import LocalLogin, hash_password
 secret = new_secret()
 main.approver = Approver(secret=secret, mode="totp", max_failures=3, lockout=60)
 main.login = LocalLogin(USER, hash_password(PASSWORD))
-browser = TestClient(main.app)          # the user's browser: a session, but no API key
+browser = TestClient(main.app, base_url="https://testserver")          # the user's browser: a session, but no API key
 assert log_in(browser).status_code == 303
 main.pool = FakePool()
 
