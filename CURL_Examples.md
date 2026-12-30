@@ -135,17 +135,23 @@ The response starts with the 6-character change ID, e.g.
 
 ## 5. confirm_change - apply the staged change
 
-Unless the device is set to `confirm: off` (or `WIREHAND_CONFIRM_MODE=off`), this also
-needs `approval`: the current 6-digit code from the authenticator app holding
-`WIREHAND_TOTP_SECRET`. Without it the call is refused and the change stays staged.
+Unless the device is set to `confirm: off` (or `WIREHAND_CONFIRM_MODE=off`), the change must
+first be approved in the browser: open `http://<clab-host>:8110/approval`, log in, compare
+device and lines, and enter the current 6-digit code next to the change. Without that the
+call is refused and the change stays staged.
 
 ```bash
-# with approval (the normal case)
-curl -s -H "$AUTH" -X POST "$WH/confirm_change?code=7F80AE&approval=734891"
+# not approved on the page yet -> 403 with the link, change still staged
+curl -s -i -H "$AUTH" -X POST "$WH/confirm_change?code=7F80AE"
 
-# no approval / a made-up one -> 403, change still staged
-curl -s -i -H "$AUTH" -X POST "$WH/confirm_change?code=7F80AE" | head -1
-curl -s -i -H "$AUTH" -X POST "$WH/confirm_change?code=7F80AE&approval=123456" | head -1
+# the same call after the approval -> APPLIED
+curl -s -H "$AUTH" -X POST "$WH/confirm_change?code=7F80AE"
+
+# a code in the API call has no effect -> still 403
+curl -s -i -H "$AUTH" -X POST "$WH/confirm_change?code=7F80AE&approval=734891" | head -1
+
+# the API key does not open the page -> 401, only the login form
+curl -s -i -H "$AUTH" $WH/approval | head -1
 
 # what the current code is (on the wirehand host, for testing - normally you read
 # this from your phone)
@@ -177,7 +183,8 @@ curl -s -i -H "$AUTH" -H "Content-Type: application/json" -X POST $WH/propose_ch
 ## 6. rollback_change - stage an undo of the last change
 
 Like propose_change, this applies nothing: on IOS-XR / VRPv8 / Junos it stages the native
-rollback and returns a change ID, which confirm_change then applies.
+rollback and returns a change ID, which confirm_change then applies - after the approval
+on the page, like any other change.
 
 ```bash
 curl -s -H "$AUTH" -X POST "$WH/rollback_change?device=xrd-test-xrd1"

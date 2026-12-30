@@ -162,6 +162,10 @@ class Setup:
         return res.stdout.splitlines()
 
 
+PAGE_DIALOG = [("User name for the approval page", "stephan"), ("Password, at least", "correct horse"),
+               ("Repeat the password", "correct horse"), ("Address", "http://192.0.2.10:8110")]
+
+
 def device_dialog(name="core-sw1", password="s3cret!%&", kind="cisco_ios", enable=None, access="rw"):
     dialog = [("Add a device now?", "y"), ("Device name", name), ("IP address", "192.0.2.20"),
               ("SSH port", "2222"), ("Device type (", kind), ("Username", "netops"),
@@ -215,7 +219,7 @@ def test_approval_off_needs_a_second_yes(wh):
 
 def test_up_builds_with_own_uid_and_stores_the_approval_secret(wh):
     wh.configure()
-    code, out = wh.run(["up"], [("Press Enter", "")])
+    code, out = wh.run(["up"], [("Press Enter", ""), *PAGE_DIALOG])
     assert code == 0, out
     secret = wh.values()["WIREHAND_TOTP_SECRET"]
     assert re.fullmatch(r"[A-Z2-7]{16,}", secret) and secret in out and "QR" in out
@@ -230,6 +234,23 @@ def test_up_builds_with_own_uid_and_stores_the_approval_secret(wh):
     # a second run keeps the secret
     code, out = wh.run(["up"])
     assert code == 0 and wh.values()["WIREHAND_TOTP_SECRET"] == secret
+
+
+def test_up_creates_the_login_of_the_approval_page(wh):
+    """Also for an installation from before 0.8.0, which has a secret but no login."""
+    wh.configure()
+    wh.dotenv.write_text(wh.dotenv.read_text().replace("WIREHAND_TOTP_SECRET=", "WIREHAND_TOTP_SECRET=JBSWY3DPEHPK3PXP"))
+    name, password, repeat, url = PAGE_DIALOG
+    code, out = wh.run(["up"], [
+        name, password, (repeat[0], "something else"),                                  # differ
+        name, (password[0], "short"), (repeat[0], "short"),                             # refused by app.login
+        name, password, repeat, (url[0], "clab-host"), url])
+    assert code == 0, out
+    values = wh.values()
+    assert values["WIREHAND_APPROVAL_USER"] == "stephan" and values["WIREHAND_APPROVAL_URL"] == url[1]
+    assert values["WIREHAND_APPROVAL_PASSWORD_HASH"].startswith("scrypt:")
+    for text in (wh.log.read_text(), wh.dotenv.read_text()):       # neither an argument nor stored
+        assert password[1] not in text
 
 
 def test_broken_inventory_is_not_started(wh):
@@ -286,7 +307,7 @@ def test_full_run_piped_into_bash(wh):
     """'curl | bash': stdin is the script, the answers come from the terminal."""
     code, out = wh.run([], [
         ("Install folder", str(wh.dir)), ("Folder with", ""), ("Approval mode", ""),
-        ("Press Enter", ""), ("Add a device now?", "")], piped=True)
+        ("Press Enter", ""), *PAGE_DIALOG, ("Add a device now?", "")], piped=True)
     assert code == 0, out
     assert "== Done" in out
     assert "sudo" not in wh.log.read_text()
@@ -304,7 +325,7 @@ def test_clone_and_update(wh):
         f'[url "file://{wh.dir}"]\n\tinsteadOf = https://github.com/stephan96/wirehand.git\n')
     target = wh.home / "docker/wirehand"
     wh.env["STUB_CONTAINER_DIR"] = str(target)
-    rest = [("Folder with", ""), ("Approval mode", ""), ("Press Enter", ""), ("Add a device now?", "")]
+    rest = [("Folder with", ""), ("Approval mode", ""), ("Press Enter", ""), *PAGE_DIALOG, ("Add a device now?", "")]
     code, out = wh.run([], [("Install folder", "~/docker/wirehand")] + rest, piped=True)
     assert code == 0 and (target / ".env").exists(), out
 
@@ -319,7 +340,7 @@ def test_clone_and_update(wh):
     assert code == 1 and "has local changes" in out and not (target / "NEW").exists()
 
     compose.write_text(original)
-    code, out = wh.run([], update + [r for r in rest if r[0] != "Press Enter"], piped=True)
+    code, out = wh.run([], update + [r for r in rest if r not in [("Press Enter", ""), *PAGE_DIALOG]], piped=True)
     assert code == 0 and (target / "NEW").exists(), out
 
 

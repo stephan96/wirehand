@@ -10,7 +10,7 @@
 #   docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)
 # (not as a 'UID=... GID=... docker compose' prefix: bash/zsh mark UID read-only, and
 #  compose would silently fall back to the 1000 defaults below)
-# UVICORN workers MUST stay at 1: pending change codes and the SSH pool are in-process.
+# UVICORN workers MUST stay at 1: pending changes with their approvals, page logins and the SSH pool are in-process.
 
 services:
   wirehand:
@@ -19,7 +19,7 @@ services:
       args:
         APP_UID: "${UID:-1000}"
         APP_GID: "${GID:-1000}"
-    image: wirehand:0.7.1
+    image: wirehand:0.8.0
     container_name: wirehand
     restart: unless-stopped
     network_mode: host
@@ -52,7 +52,7 @@ services:
       WIREHAND_CHECK_TIMEOUT: "2"      # seconds per device for list_devices(check=true) and before staging a change
       WIREHAND_SESSION_LOG: "0"        # "1" = write per-device session logs to /app/data (debugging)
       WIREHAND_MAX_OUTPUT_CHARS: "80000"   # ~20k tokens
-      WIREHAND_CORS_ORIGINS: "*"           # tighten to e.g. "http://<webui-host>:3000" once it works
+      WIREHAND_CORS_ORIGINS: "*"           # tool API only, never the approval page; tighten to e.g. "http://<webui-host>:3000" once it works
     volumes:
       - ./config:/app/config:ro
       - ${WIREHAND_CLAB_DIR:-./clab-empty}:/clab:ro   # host path from .env, e.g. /home/<user>/containerlabs

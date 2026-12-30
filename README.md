@@ -2,7 +2,7 @@
 
 *LLM-driven network operations, with human approval for every change.*
 
-**Version:** 0.7.1 · **License:** [Apache-2.0](LICENSE)
+**Version:** 0.8.0 · **License:** [Apache-2.0](LICENSE)
 
 ## Contents
 
@@ -87,9 +87,9 @@ one of the existing platforms does. See
 **Security by design**
 
 - Credentials stay on the wirehand server; the LLM never sees them.
-- Every change is staged, human-approved via a one-time TOTP code, snapshotted and
-  audited. TOTP approval can be turned off globally or per device (e.g. for disposable
-  lab nodes); see Configuration.
+- Every change is staged, approved by a human on a page outside the chat (login plus a
+  one-time TOTP code per change), snapshotted and audited. TOTP approval can be turned off
+  globally or per device (e.g. for disposable lab nodes); see Configuration.
 
 ## Demo videos
 
@@ -125,11 +125,11 @@ Listed in the order a session typically uses them.
 
 | Tool | Type | What it does |
 |---|---|---|
-| `list_devices(refresh, check)` | read | Device names, platform, access level, CONFIRM (what applying a change needs: `totp` = authenticator code + change ID, `off` = change ID only, `-` = read-only), mgmt IP. `refresh=true` forces a rescan; `check=true` adds a STATE column (up / DOWN / `up?`) by TCP-probing each SSH port from the wirehand host. |
+| `list_devices(refresh, check)` | read | Device names, platform, access level, CONFIRM (what applying a change needs: `totp` = your approval on the approval page, `off` = change ID only, `-` = read-only), mgmt IP. `refresh=true` forces a rescan; `check=true` adds a STATE column (up / DOWN / `up?`) by TCP-probing each SSH port from the wirehand host. |
 | `get_facts(device)` | read | One-call overview bundle (version, interfaces, routing summary, neighbors, recent log) - the intended first step of an analysis. |
 | `run_read(device, commands, filter, context)` | read | Read-only commands. On network devices a blocklist plus argument-level checks; on **Linux devices an allow-list**: only known read-only commands run at all, everything else is refused (see "Key properties"). `device` accepts several names comma-separated. `filter` is a server-side case-insensitive regex; only matching lines (plus `context` surrounding lines) are returned - essential for running-configs and logs. |
 | `propose_change(device, config, reason, mode)` | stage | Checks that the device is reachable, builds a preview, returns a 6-char change ID. **Applies nothing.** `mode='config'` (default) = configuration lines; `mode='exec'` = operational maintenance commands (reset, clear, process restarts) that must run in user/exec view - e.g. Huawei `reset ospf process 1`. |
-| `confirm_change(code, approval)` | write | Saves a configuration snapshot, then applies the staged change identified by its change ID (`code`): config mode + commit/save for `config`, plain exec for `exec` and for a staged `rollback`. Requires `access: rw` and - unless confirmation is switched off for that device - `approval`: the current 6-digit one-time code from the operator's authenticator app. See "Approving changes". |
+| `confirm_change(code)` | write | Saves a configuration snapshot, then applies the staged change identified by its change ID (`code`): config mode + commit/save for `config`, plain exec for `exec` and for a staged `rollback`. Requires `access: rw` and - unless confirmation is switched off for that device - that the user has approved this change on the approval page. See "Approving changes". |
 | `rollback_change(device)` | stage | IOS-XR / VRPv8 / Junos: *stages* a native rollback of the last commit and returns a change ID - **undoes nothing** until `confirm_change`. Other platforms: touches nothing and returns the snapshot from before the last **applied** change, so a corrective change can be proposed. Linux has no snapshots. |
 | `create_snapshot(device, reason)` | read | Saves the current configuration as a snapshot on demand, e.g. as a baseline before a maintenance window. Changes nothing on the device, needs no approval, works on `access: ro` devices too. Not needed before a change - `confirm_change` saves one itself. Linux has no snapshots. |
 | `list_snapshots(device)` | read | The saved configuration snapshots of a device, newest first: change ID, what became of the change (applied, rejected, outcome unknown, on demand, ...), reason, and the rollback base. See "Audit log & snapshots". |
@@ -165,10 +165,10 @@ output together with the hint to use `filter`.
 - **The approval is something the model cannot produce.** The change ID travels back
   through the model, so on its own it proves nothing - a model that decides to approve for
   you simply calls `confirm_change` with the change ID it was just handed, and small local models
-  do exactly that. `confirm_change` therefore also wants a one-time code (TOTP) from the
-  operator's authenticator app: valid ~30 seconds, consumed on first use, never visible to
-  the model until a human types it into the chat. No system prompt can replace this - see
-  "Approving changes".
+  do exactly that. `confirm_change` therefore only applies what a human has approved on
+  wirehand's own web page: behind a login, with a one-time code (TOTP) that is consumed on
+  first use and counts for that one change. The code never passes through the chat. No
+  system prompt can replace this - see "Approving changes".
 - **Every tool call ends.** Each tool has an overall deadline (60 s by default). A
   `confirm_change` that runs out of time answers `OUTCOME UNKNOWN` instead of guessing,
   and a change command is never sent twice (see "Timeouts and unknown outcomes").
@@ -194,12 +194,13 @@ the quick start below step by step and asks before every change:
 2. clones wirehand to `~/docker/wirehand` (or a folder of your choice)
 3. creates `.env` with a random API key, asks for the containerlab folder and the approval mode
 4. offers to install containerlab if it is missing (default: no)
-5. builds the image, sets up the approval codes (as a QR code, or as text without `qrencode`), starts wirehand
+5. builds the image, sets up the approval codes (as a QR code, or as text without `qrencode`)
+   and the login and address of the approval page, starts wirehand
 6. checks `/health` and `list_devices`
 7. adds devices to the inventory, if you want
 
 Running it again is safe: existing settings are the defaults, the API key and the approval
-secret stay, and `.env` and `config/inventory.yaml` are backed up (`*.bak-<time>`) before they change. The
+secret and login stay, and `.env` and `config/inventory.yaml` are backed up (`*.bak-<time>`) before they change. The
 backups contain credentials too; delete them when you no longer need them.
 
 In an existing clone every step also runs on its own, for example `./install.sh add-device`;
@@ -255,7 +256,9 @@ wirehand-lab-xrd-xrd3 cisco_xr       rw  off     172.20.25.2     containerlab wi
 ```
 
 CONFIRM is `off` here because this lab runs with `WIREHAND_CONFIRM_MODE=off`; with the
-shipped default (`totp`) the column reads `totp`.
+shipped default (`totp`) the column reads `totp`. In that mode, changes can only be applied
+once the approval codes and the login of the approval page are set up: see
+[Setting it up](#setting-it-up).
 
 To let an LLM use the tools, register wirehand in your front-end; see
 [Connecting the front-ends](#connecting-the-front-ends).
@@ -397,6 +400,27 @@ automatic snapshot cleanup (see "Audit log & snapshots"). Behaviour changes:
 - `confirm_change` answers name the pre-change snapshot by name, with the `get_snapshot`
   call to read it, instead of a file path.
 
+**Upgrading to 0.8.0 needs a login.** Changes are now approved on a web page, no longer with
+a code in the chat (issue #65): a code for change A could also apply change B. Until the
+login exists, `confirm_change` answers 503 on every `totp` device. Reading and proposing keep
+working, and `confirm: off` devices are not affected.
+
+1. Create the login and put the two printed lines into `.env`:
+   `docker exec -it wirehand python -m app.login --new`
+   (`./install.sh up` asks for it and for the address in step 2.)
+2. Set `WIREHAND_APPROVAL_URL` in `.env` to the address your browser reaches wirehand under,
+   e.g. `http://192.0.2.10:8110`, then run `docker compose up -d`. Bookmark `<that address>/approval`.
+3. Replace the system prompt in the front-end (see "Connecting the front-ends") and refresh
+   the tool server there: `confirm_change` has no `approval` parameter any more. A code sent in
+   the chat approves nothing.
+4. Alert workflows that waited for a code as a reply: post the link from the
+   `propose_change` answer instead, and let the reply only wake the model up.
+
+An existing `WIREHAND_TOTP_SECRET` and the entry in your authenticator app stay valid.
+
+New audit events: `change_approved`, `approval_denied`, `approval_login` and
+`approval_login_failed`. After `DEVICE BUSY` or a failed snapshot, no new code is needed.
+
 **Upgrading to 0.7.1:** bug fixes.
 
 - **Junos: `rollback_change` works** (issue #57). It waited for the operational prompt after
@@ -503,6 +527,10 @@ WIREHAND_API_KEY=change-me-long-random-string
 WIREHAND_CONFIRM_MODE=totp                    # totp (default) | off - see "Approving changes"
 WIREHAND_TOTP_SECRET=JBSWY3DPEHPK3PXP...      # docker exec wirehand python -m app.approval --new
 WIREHAND_APPROVAL_MAX_AGE=120                 # seconds a code stays valid after the app moves on
+WIREHAND_APPROVAL_USER=stephan                # login of the approval page; both lines from:
+WIREHAND_APPROVAL_PASSWORD_HASH=scrypt:...    # docker exec -it wirehand python -m app.login --new
+WIREHAND_APPROVAL_URL=http://192.0.2.10:8110  # address your browser reaches wirehand under
+WIREHAND_APPROVAL_SESSION_MINUTES=480         # how long a login on that page lasts
 WIREHAND_CLAB_DIR=/path/to/containerlabs       # host path with your labs
 UBUNTU_USER=netops                           # credentials referenced from inventory.yaml
 UBUNTU_PASS=...
@@ -868,7 +896,7 @@ type works, consider contributing it.
 Admin -> Settings -> **External Tools** -> add: URL `http://<clab-host>:8110`, Auth
 Bearer, key = `WIREHAND_API_KEY`. Note that Open WebUI's *browser* talks to the tool
 server directly: the URL must be reachable from your workstation, and CORS is handled by
-the tool (`WIREHAND_CORS_ORIGINS`, default `*`). The known Save-button issue on LAN-HTTP
+the tool (`WIREHAND_CORS_ORIGINS`, default `*`; it never applies to the approval page). The known Save-button issue on LAN-HTTP
 applies (workaround: SSH tunnel to localhost:3000).
 
 Per chat: enable the tool and use **Native** function calling. Recommended: a dedicated
@@ -881,9 +909,12 @@ system prompt:
 > filter regex. Never claim a command ran unless you called a tool; base all findings
 > on tool output only. On AUTHENTICATION FAILED, report it and stop for that device; if
 > the user says the credentials are fixed, call list_devices(refresh=true) and try
-> again. Changes: call propose_change, show the user the preview and the change ID, then
-> stop and wait for explicit approval; only then call confirm_change with that exact
-> change ID. Maintenance commands (reset, clear, process restarts) go through propose_change
+> again. Changes: call propose_change, show the user the preview, the change ID and, if the
+> answer contains one, the link to the approval page, exactly as returned. Then stop and
+> wait. The user approves on that page, not in the chat: never ask for a 6-digit code. When
+> the user replies (e.g. "approved"), call confirm_change with that exact change ID, then
+> verify the result with run_read. If confirm_change says the change is not approved, pass
+> on the link and wait again; do not retry on your own. rollback_change works the same way. Maintenance commands (reset, clear, process restarts) go through propose_change
 > with mode='exec', never run_read. If unsure about platform CLI syntax, verify it via
 > web search before proposing a change.
 
@@ -923,14 +954,14 @@ message. Same text as above, with the middle paragraph added:
 > questions that need no device access (concepts, CLI syntax, planning) are answered
 > normally.
 >
-> Changes: call propose_change, show the user the preview and the change ID, then stop
-> and wait for explicit approval; only then call confirm_change with that exact change ID.
-> The same applies to rollback_change: it only stages the undo and returns a change ID, so show
-> it, wait for approval, then call confirm_change. If the tool answer asks for an
-> approval code, the user has to read a 6-digit number from their authenticator app:
-> ask for it in plain words and wait for their reply. Never put a number there that
-> the user did not just send you - you cannot compute it, an old one will not work,
-> and a wrong one is logged as a failed approval.
+> Changes: call propose_change, show the user the preview, the change ID and, if the answer
+> contains one, the link to the approval page, exactly as returned. Then stop and wait.
+> The user approves on that page, not in the chat: never ask for a 6-digit code, and if
+> the user sends one, say that it belongs on the page. When the user replies (e.g.
+> "approved"), call confirm_change with that exact change ID, then verify the result with
+> run_read. If confirm_change says the change is not approved, pass on the link and wait
+> again; do not retry on your own. The same applies to rollback_change: it only stages the
+> undo and returns a change ID.
 > Maintenance commands (reset, clear, process restarts) go through propose_change with
 > mode='exec', never run_read. If unsure about platform CLI syntax, verify it via web
 > search before proposing a change.
@@ -1187,12 +1218,19 @@ confirm_change(code='65C02D')
 approve" - it says what actually happens.)
 
 Nothing in a system prompt fixes this. The model is *told* to wait, and the change ID it needs
-is in its own context - instructions it can ignore, plus a secret it already has. So the
-approval is a **time-based one-time code (TOTP)** that only a human can read:
+is in its own context - instructions it can ignore, plus a secret it already has.
+
+A one-time code in the chat does not fix it either, which is how it worked until 0.7.1. The
+code says nothing about the change it was read out for, and the model decides which change
+ID it sends along, so a code for change A could apply change B (issue #65). So the approval
+is given **outside the chat**: wirehand serves a page, `http://<wirehand-host>:8110/approval`,
+that shows the staged changes straight from the server. You log in, compare device and
+lines, and enter a **time-based one-time code (TOTP)** next to the change. That code counts
+for this one change, and the model never sees it.
 
 | `WIREHAND_CONFIRM_MODE` | `confirm_change` needs | Use for |
 |---|---|---|
-| `totp` (default) | the change ID (`code`) **and** a fresh 6-digit code from your authenticator app | anything you care about |
+| `totp` (default) | the change ID (`code`) **and** your approval of this change on the page | anything you care about |
 | `off` | the change ID (`code`) only - the model may apply its own proposal | disposable labs, unattended runs |
 
 `confirm: totp` / `confirm: off` per device in [`config/inventory.yaml`](#configinventoryyaml)
@@ -1208,7 +1246,7 @@ device `confirm:`  >  kinds.<kind>.confirm  >  containerlab.default_confirm  >  
 The model does not have to guess which rule applies: `list_devices` shows the effective
 mode per device in its CONFIRM column (`totp`, `off`, or `-` for read-only devices). It is
 the result of this resolution, not the raw `confirm:` key, so the model can tell you
-*before* proposing a change whether you will need your authenticator app. A `totp` device
+*before* proposing a change whether you will have to approve it. A `totp` device
 stays `totp` in that column even when no usable secret is configured, because
 `confirm_change` will refuse it.
 
@@ -1221,7 +1259,8 @@ spelling. Anything other than `totp`/`off` fails the inventory load at startup. 
 
 ```bash
 docker exec wirehand python -m app.approval --new     # prints secret + otpauth:// URI
-$EDITOR .env                                          # WIREHAND_TOTP_SECRET=<the secret>
+docker exec -it wirehand python -m app.login --new    # asks for user name and password, prints two lines
+$EDITOR .env                                          # those three lines, and WIREHAND_APPROVAL_URL
 docker compose up -d
 ```
 
@@ -1230,31 +1269,60 @@ typing it or by scanning the URI - `qrencode -t ANSIUTF8 '<uri>'` turns it into 
 in the terminal. The secret lives only in `.env` and the app; **no API endpoint ever
 returns it**, precisely so a front-end (and with it the model) cannot fetch it.
 
+The login is one local user; `.env` holds only a hash of the password. It opens the page
+and nothing else: every approval still needs its own code. The API key does not open the
+page. `WIREHAND_APPROVAL_URL` is the address your *browser* reaches wirehand under; the tool
+answers build their link from it.
+
+**Bookmark the page, and trust only what it shows.** Everything in the chat passes through
+the model: a preview, a tool output or a link shown there proves nothing, and a manipulated
+model could show a link to a different site.
+
+**Plain HTTP is for lab use only.** wirehand has no TLS yet (issue #11), so password, session
+cookie and codes can be read on the network path between your browser and wirehand. That
+is not enough for production devices.
+
 #### What a change looks like in the chat
 
 ```
 you:   add a loopback on vrp1
-model: <calls propose_change, shows the preview and the change ID, then stops and asks>
-you:   734891                       <- read from the authenticator app
-model: <calls confirm_change(code='65C02D', approval='734891')>  -> APPLIED
+model: <calls propose_change, shows the preview, change ID 65C02D and the link, then stops>
+you:   <open the bookmarked page, compare device and lines, enter 734891, "Approve change 65C02D">
+you:   approved
+model: <calls confirm_change(code='65C02D')>  -> APPLIED, then checks it with run_read
 ```
 
-A wrong or invented approval is refused with HTTP 403, logged as `confirm_denied`, and
-leaves the change staged so you can simply send the right number. Five failures within
-two minutes lock approvals for a while (`WIREHAND_APPROVAL_MAX_FAILURES`,
-`WIREHAND_APPROVAL_LOCKOUT`) - six digits are guessable if you may keep trying. Each code
-is consumed on use, so a model cannot reuse the number you read out a minute ago for a
-second change.
+The reply only wakes the model up; it approves nothing. If you reply without having
+approved on the page, `confirm_change` answers HTTP 403 with the link, logs
+`confirm_denied`, and the change stays staged. The page never applies anything itself. In
+an alert workflow, post the link from the tool answer and continue on any reply.
 
-You are not racing the 30-second clock: a code is still accepted for
-`WIREHAND_APPROVAL_MAX_AGE` seconds (default 120) after your app stopped showing it, because
-a local model can easily think for a minute before it calls `confirm_change`. Raise it if
-your model is slower than that; single use and the lockout keep a longer window cheap.
-Codes from the *next* step are accepted too (`WIREHAND_APPROVAL_SKEW_STEPS`, default 1), for
-a phone clock that runs slightly ahead.
+What the page guarantees:
 
-If the mode is `totp` and no usable secret is configured, `confirm_change` fails **closed**
-(HTTP 503) with setup instructions. Changes stop; nothing gets applied by accident.
+- It shows the exact lines that are sent, and the device's platform and address. Lines, device
+  and mode cannot change after staging. If the device gets another address or platform before
+  `confirm_change`, the change is refused (409).
+- The reason comes from the model and is marked as such. Control characters and other
+  invisible characters are shown as `U+XXXX`.
+- Notes below the lines name what wirehand may add while sending, e.g. a `quit` on Huawei.
+
+The approval belongs to the change and ends with it: when it is applied, when it expires
+(10 minutes after staging), or when wirehand restarts. If `confirm_change` could not send
+anything (device busy, failed snapshot), the approval stays valid, because it was given for
+exactly these lines and none of them reached the device.
+
+A wrong code is refused, logged as `approval_denied`, and leaves the change open. Five failures
+within two minutes lock approvals for a while (`WIREHAND_APPROVAL_MAX_FAILURES`,
+`WIREHAND_APPROVAL_LOCKOUT`) - six digits are guessable if you may keep trying. Each code is
+consumed on use, so the next change needs the next code. Five failed logins from one address
+within five minutes lock the login for that address; 50 from all addresses lock it for everyone.
+
+A code is still accepted for `WIREHAND_APPROVAL_MAX_AGE` seconds (default 120) after your app
+stopped showing it. Codes from the *next* step are accepted too (`WIREHAND_APPROVAL_SKEW_STEPS`,
+default 1), for a phone clock that runs slightly ahead.
+
+If the mode is `totp` and the secret or the login is missing or unusable, `confirm_change` fails
+**closed** (HTTP 503) with setup instructions. Changes stop; nothing gets applied by accident.
 
 ## Timeouts and unknown outcomes
 
@@ -1300,9 +1368,10 @@ until the SSH connect limits above run out. Calls in that time get 409 `DEVICE B
 |---|---|---|
 | 504 `OUTCOME UNKNOWN` | the deadline ran out while the change was being applied | do not retry; check the state with `run_read`, report to the user |
 | 502 `NOT CONFIRMED - OUTCOME UNKNOWN` | a change step failed after it was sent (e.g. the connection dropped) | the same |
+| 403 `NOT APPLIED - the user has not approved ...` | no approval on the page yet; the change stays staged | pass on the link, wait for the user's reply, do not retry on its own |
 | 502 `NOT COMPLETED` | the device is still asking a question; the operation did not run | report it; it needs a `prompts` fix on the host |
-| 504 / 502 `NOT APPLIED ... still staged` | connecting or the configuration snapshot failed; nothing was sent | tell the user, then call `confirm_change` again; in totp mode with a **new** approval code |
-| 409 `DEVICE BUSY` | another call still holds the device; nothing was sent | wait, then call `confirm_change` again; in totp mode with a **new** approval code |
+| 504 / 502 `NOT APPLIED ... still staged` | connecting or the configuration snapshot failed; nothing was sent | tell the user, then call `confirm_change` again; an approval stays valid |
+| 409 `DEVICE BUSY` | another call still holds the device; nothing was sent | wait, then call `confirm_change` again; an approval stays valid |
 
 A change command is **never sent twice**. Reads reconnect and retry once after an error,
 because a pooled session may have been closed silently by the device. Change commands
@@ -1422,7 +1491,7 @@ docker cp wirehand:/app/data ./wirehand-data-backup
 Each audit entry holds timestamp, event (`run_read`, `propose_change`, `confirm_change`,
 `rollback_staged`, `rollback_snapshot`, `confirm_denied`, `confirm_incomplete`, `confirm_rejected`,
 `confirm_unknown`, `confirm_timeout`, `read_timeout`, `confirm_not_sent`, `device_busy`,
-`device_unreachable`, `snapshot_saved`, `create_snapshot`,
+`device_unreachable`, `change_approved`, `approval_denied`, `approval_login`, `approval_login_failed`, `snapshot_saved`, `create_snapshot`,
 `list_snapshots`, `get_snapshot`, `snapshot_pruned`, ...), device, the commands/lines
 involved and, for changes, the change ID and snapshot path - never credentials. The file
 is plain JSONL: one JSON object per line, greppable and jq-able.
@@ -1443,14 +1512,16 @@ changes with age).
 | `confirm_change` returns 502 `NOT COMPLETED: the device asked ...` | the platform asks a question wirehand does not know | add the pattern to `prompts` in `config/platforms/` and restart; nothing was applied, the session was dropped |
 | `confirm_change` returns 504 `OUTCOME UNKNOWN` | the device did not finish within `WIREHAND_DEADLINE_CONFIRM` | check the device state with `run_read` and decide by hand; nothing is rolled back automatically. If the device is just slow at committing, raise `WIREHAND_DEADLINE_CONFIRM` (and the front-end's tool timeout with it) |
 | `confirm_change` returns 502 `NOT CONFIRMED - OUTCOME UNKNOWN` | the connection broke after the change was sent | check the device state with `run_read`; the change ID is used up, propose again if needed |
-| `confirm_change` returns 504 / 502 `NOT APPLIED ... still staged` | connecting to the device or saving its configuration snapshot failed; nothing was sent | fix what the answer names, then confirm again (totp: with a new code). If the configuration is just long, raise `WIREHAND_CMD_TIMEOUT` and `WIREHAND_DEADLINE_CONFIRM` (and the front-end's tool timeout with them) |
+| `confirm_change` returns 504 / 502 `NOT APPLIED ... still staged` | connecting to the device or saving its configuration snapshot failed; nothing was sent | fix what the answer names, then confirm again; an approval stays valid. If the configuration is just long, raise `WIREHAND_CMD_TIMEOUT` and `WIREHAND_DEADLINE_CONFIRM` (and the front-end's tool timeout with them) |
 | `propose_change` returns 502 `does not answer on its SSH port` | the device is down or not reachable from the wirehand host | `list_devices(check=true)`; propose again once it is up |
 | HTTP 409 `DEVICE BUSY` | another call (often one that timed out) still holds that device | wait a minute and retry; nothing was sent |
 | Junos: HTTP 409 `DEVICE BUSY ... refused configuration mode` | another user has uncommitted changes or holds the configuration exclusively | let them commit or discard (`rollback 0`), then confirm again; nothing was sent |
 | The model reports a timeout, wirehand's audit log shows the call succeeded | the front-end's tool timeout is shorter than wirehand's deadline | raise the front-end's tool timeout above 60 s (or above your `WIREHAND_DEADLINE_*`) |
-| `confirm_change` returns 503 with a setup hint | `WIREHAND_CONFIRM_MODE=totp` but no usable `WIREHAND_TOTP_SECRET` | generate one (`docker exec wirehand python -m app.approval --new`), put it in `.env`, `docker compose up -d` - or set `WIREHAND_CONFIRM_MODE=off` |
-| `confirm_change` returns 403 "approval code is not valid (right now)" | phone clock drift, or the model made the number up | compare `docker exec wirehand python -m app.approval` with your app; the change stays staged, just send a fresh code |
-| "approval code is not valid - wrong, or expired" although you read it correctly | the model took longer than `WIREHAND_APPROVAL_MAX_AGE` to call `confirm_change`, or the phone clock is off | send a fresh code; raise `WIREHAND_APPROVAL_MAX_AGE` for slow models; enable automatic time on the phone |
+| `confirm_change` returns 503 with a setup hint | `WIREHAND_CONFIRM_MODE=totp`, but `WIREHAND_TOTP_SECRET` or the login of the approval page is missing or unusable | follow the hint (`python -m app.approval --new` / `python -m app.login --new`), put the lines in `.env`, `docker compose up -d` - or set `WIREHAND_CONFIRM_MODE=off` |
+| `confirm_change` returns 403 "the user has not approved change ..." | nobody approved this change on the page; a code or "approved" in the chat does not count | open the page, enter the code there, then reply in the chat |
+| The tool answers contain no link, only "WIREHAND_APPROVAL_URL is not set" | the setting is missing, or not of the form `http://host:port` | set it in `.env`, `docker compose up -d` |
+| Approval page: 403 "this form was not sent from the approval page" | a reverse proxy changes the host name or adds TLS | set `WIREHAND_APPROVAL_URL` to the address in the browser |
+| Approval page: "approval code is not valid - wrong, or expired" | phone clock drift, or a typing error | compare `docker exec wirehand python -m app.approval` with your app; enable automatic time on the phone; the change stays open, just enter the next code |
 | "too many wrong approval codes - locked" | five refused approvals in two minutes | wait it out, or raise `WIREHAND_APPROVAL_MAX_FAILURES` / lower `WIREHAND_APPROVAL_LOCKOUT` |
 | A harmless-looking Linux command gets a 403 | the read path is allow-list only for Linux devices | `python -m app.safety --explain linux '<command>'` shows why; if it really is read-only, add it to `config/safety/local/linux.yaml` (then `python -m app.safety --lint`); if it writes, it belongs in `propose_change` |
 | Container exits at startup, log says `safety rule directory not found`, `no rule file for ...` or names an entry in `config/safety/` | the read-path rules are missing or malformed, or a device type has no file - wirehand refuses to run without them | `python -m app.safety --lint config/safety` on the host names file and entry; check that the `./config` bind mount is present |
@@ -1466,11 +1537,11 @@ changes with age).
 
 ```bash
 pip install -r requirements.txt pytest httpx
-python -m pytest tests/                  # read path, platform files, approval codes, device prompts, containerlab discovery, timeouts, snapshots, installer
+python -m pytest tests/                  # read path, platform files, approval codes and page, device prompts, containerlab discovery, timeouts, snapshots, installer
 PYTHONPATH=. python tests/test_api.py    # full propose/confirm/rollback/approval flow against a fake pool
 ```
 
-`tests/toolcall_suite.md` is a 20-prompt regression set for judging how reliably a
+`tests/toolcall_suite.md` is a 22-prompt regression set for judging how reliably a
 given LLM drives these tools - run it after every model or prompt change.
 
 ## Design rules
@@ -1538,11 +1609,11 @@ the chat claims something ran and the audit log has no entry, it did not run.
 Instructions to a model are requests, not guarantees. So the rules that really matter
 are enforced in wirehand's own code, where the model cannot talk its way around them:
 the model never sees passwords, reading refuses anything that could change a device,
-and changes need a code that a human must approve. See "Key properties".
+and changes need an approval that a human gives outside the chat. See "Key properties".
 
 **8. Exactly one server process.**
 Web services are often run as several parallel copies (*workers*) for speed. wirehand
-deliberately runs a single one. The change IDs of changes waiting to be confirmed,
+deliberately runs a single one. The changes waiting to be confirmed with their approvals,
 and the open SSH connections to devices, are kept in that process's memory. With two
 copies, a change could be proposed in one and confirmed in the other, which would not
 know the change ID - confirmation would fail at random. For a tool used by a few people through
@@ -1565,8 +1636,9 @@ What this means in practice:
   change IDs and the SSH connection pool live in that process, so it cannot be scaled
   out to several workers or containers.
 - **Shared identities.** All front-ends use the same `WIREHAND_API_KEY`, and every
-  approval uses the same `WIREHAND_TOTP_SECRET`. wirehand cannot tell users apart, so
-  the audit log does not record who proposed or approved a change.
+  approval uses the same login and `WIREHAND_TOTP_SECRET`. wirehand cannot tell users apart:
+  the audit log names the login that approved a change, but not the person, and not who
+  proposed it.
 - **Local files.** The audit log and snapshots are plain files under `WIREHAND_DATA`.
 
 Multi-user use has not been designed yet. Before several people work through one

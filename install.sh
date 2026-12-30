@@ -420,7 +420,7 @@ configure_approval() {
     local current mode
     current=$(env_get WIREHAND_CONFIRM_MODE)
     info "How is a change approved before wirehand applies it?"
-    info "  totp  you read a 6-digit code from an authenticator app to the model (recommended)"
+    info "  totp  you approve each change on a web page, with a code from an authenticator app (recommended)"
     info "  off   the model may apply its own proposals - only for disposable labs"
     while true; do
         ask mode "Approval mode, totp or off" "${current:-totp}"
@@ -482,8 +482,52 @@ setup_totp() {
     if command -v qrencode >/dev/null; then qrencode -t ANSIUTF8 <<<"$uri" || true; fi
     info "secret: $secret"
     info "URI:    $uri"
-    info "Keep it away from the model: whoever has it can approve changes."
+    info "Keep it away from the model: it is one half of every approval."
     ask reply "Press Enter when it is in the app"
+}
+
+# The login of the approval page and the address the user's browser reaches it under
+setup_approval_page() {
+    [[ $(env_get WIREHAND_CONFIRM_MODE) == off ]] && return 0
+    if [[ -n $(env_get WIREHAND_APPROVAL_USER) && -n $(env_get WIREHAND_APPROVAL_PASSWORD_HASH) ]]; then
+        ok "the login of the approval page is already set"
+    else
+        title "Approval page"
+        info "You approve changes at $BASE_URL/approval, outside the chat."
+        info "Choose a login for it. The password is stored as a hash only."
+        create_page_login
+    fi
+    [[ -n $(env_get WIREHAND_APPROVAL_URL) ]] || ask_page_url
+}
+
+create_page_login() {
+    local user password repeated out hash
+    while true; do
+        ask user "User name for the approval page" "$(id -un)"
+        ask_secret password "Password, at least 10 characters"
+        ask_secret repeated "Repeat the password"
+        if [[ $password != "$repeated" ]]; then warn "the passwords differ"; continue; fi
+        # through stdin: 'ps' would show an argument
+        out=$(printf '%s\n' "$password" \
+              | compose run --rm --no-deps -T wirehand python -m app.login --new --user "$user" --password-stdin) \
+            || { warn "this login was not accepted (see above)"; continue; }
+        hash=$(sed -n 's/^WIREHAND_APPROVAL_PASSWORD_HASH=//p' <<<"$out")
+        [[ -n $hash ]] || die "could not create the login"
+        env_set WIREHAND_APPROVAL_USER "$user"
+        env_set WIREHAND_APPROVAL_PASSWORD_HASH "$hash"
+        return
+    done
+}
+
+ask_page_url() {
+    local url
+    info "The chat links to the page. Which address does your browser reach this host under?"
+    while true; do
+        ask url "Address" "http://$(uname -n):$PORT"
+        [[ $url =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$ || $url =~ ^https?://\[[A-Fa-f0-9:]+\](:[0-9]+)?/?$ ]] && break
+        warn "please enter it like http://192.0.2.10:$PORT"
+    done
+    env_set WIREHAND_APPROVAL_URL "$url"
 }
 
 step_up() {
@@ -492,6 +536,7 @@ step_up() {
     compose build --build-arg "APP_UID=$(id -u)" --build-arg "APP_GID=$(id -g)" \
         || die "the image build failed"
     setup_totp
+    setup_approval_page
     validate_inventory || die "wirehand would not start with this configuration (see above)"
     compose up -d || die "docker compose up failed"
 }
@@ -690,6 +735,7 @@ finish() {
    Folder        $WH_DIR
    URL           http://<this-host>:$PORT   (listens on all interfaces)
    API key       grep ^WIREHAND_API_KEY= $WH_DIR/.env
+   Approve       http://<this-host>:$PORT/approval   (bookmark it, do not rely on links in the chat)
    Add devices   $WH_DIR/install.sh add-device
    Logs          docker logs wirehand
 
