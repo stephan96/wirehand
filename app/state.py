@@ -3,7 +3,7 @@
 """Audit log, pending-change store and configuration snapshots.
 
 Audit: append-only JSONL at $WIREHAND_DATA/audit.jsonl. Never contains credentials.
-Pending changes: in-memory, TTL-bound.
+Pending changes: in-memory, TTL-bound. A human's approval is stored on the change.
 Snapshots: $WIREHAND_DATA/snapshots/<device>/<YYYYmmdd-HHMMSS>.txt, the
 configuration right BEFORE a change was applied, or on demand (create_snapshot).
 What a snapshot belongs to is not stored next to the file; snapshot_index()
@@ -258,19 +258,47 @@ def snapshot_time(path: Path) -> float:
         return path.stat().st_mtime
 
 
+# Set once when a change is staged. What the user approves is what is applied.
+_FIXED_WHEN_STAGED = frozenset({"code", "device", "target", "lines", "mode", "reason", "notes", "created"})
+
+
 @dataclass
 class PendingChange:
+    """A staged change and its approval. The approval lives and dies with this
+    object: it is gone when the change is applied, expires, or wirehand restarts."""
     code: str
     device: str
-    lines: list[str]
+    lines: tuple[str, ...]
     mode: str = "config"          # config = config-view change | exec = user-view maintenance | rollback
-    snapshot_path: str = ""       # set by confirm_change, right before the change is applied
+    target: str = ""              # platform and address of the device at staging, see main._target
+    reason: str = ""              # from the model
+    notes: tuple[str, ...] = ()   # what wirehand did to the lines, or may add while sending them
     created: float = field(default_factory=time.time)
     diff: str = ""
+    snapshot_path: str = ""       # set by confirm_change, right before the change is applied
+    approved_by: str = ""         # set by ChangeStore.approve only
+    approved_at: float | None = None
+
+    def __setattr__(self, name, value):
+        if name in _FIXED_WHEN_STAGED and name in self.__dict__:
+            raise AttributeError(f"'{name}' of a staged change cannot be changed")
+        super().__setattr__(name, value)
+
+    @property
+    def approved(self) -> bool:
+        return self.approved_at is not None
+
+    @property
+    def expires_in(self) -> float:
+        return self.created + CHANGE_TTL - time.time()
 
     @property
     def expired(self) -> bool:
-        return time.time() - self.created > CHANGE_TTL
+        return self.expires_in < 0
+
+
+def _new_change_id() -> str:
+    return secrets.token_hex(3).upper()      # 6 hex chars: easy to read back in chat
 
 
 class ChangeStore:
@@ -399,17 +427,37 @@ class ChangeStore:
         except OSError:
             pass
 
-    def create(self, device: str, lines: list[str], diff: str, mode: str = "config") -> PendingChange:
-        code = secrets.token_hex(3).upper()  # 6 hex chars: easy to read back in chat
-        pc = PendingChange(code=code, device=device, lines=lines, diff=diff, mode=mode)
+    def create(self, device: str, lines: list[str], diff: str, mode: str = "config", *,
+               target: str = "", reason: str = "", notes: list[str] | None = None) -> PendingChange:
+        """Stage a change. It is not approved yet, and its content is fixed from here on."""
         with self._lock:
             self._purge()
+            code = _new_change_id()
+            while code in self._pending:     # never replace a change that may be approved already
+                code = _new_change_id()
+            pc = PendingChange(code=code, device=device, lines=tuple(lines), diff=diff, mode=mode,
+                               target=target, reason=reason, notes=tuple(notes or ()))
             self._pending[code] = pc
         return pc
 
+    def approve(self, change: PendingChange, user: str) -> None:
+        """Record the user's approval on this one change. The caller has checked
+        the one-time code. KeyError if exactly this change is no longer open."""
+        with self._lock:
+            self._purge()
+            if self._pending.get(change.code) is not change:
+                raise KeyError(f"no pending change with change ID '{change.code}'")
+            change.approved_by, change.approved_at = user, time.time()
+
+    def open_changes(self) -> list[PendingChange]:
+        """All staged changes, oldest first."""
+        with self._lock:
+            self._purge()
+            return sorted(self._pending.values(), key=lambda pc: pc.created)
+
     def peek(self, code: str) -> PendingChange:
         """Look up a staged change WITHOUT consuming it - confirm_change has to
-        check the human approval first, and a wrong code must not throw the
+        check the human approval first, and a missing one must not throw the
         staged change away."""
         with self._lock:
             self._purge()
@@ -428,7 +476,9 @@ class ChangeStore:
 
     def restore(self, pc: PendingChange) -> None:
         """Put a popped change back, unchanged (same code, same expiry) - for a
-        confirm_change that ended before anything was sent to the device."""
+        confirm_change that ended before anything was sent to the device.
+        An approval stays valid: it was given for exactly these lines, and none
+        of them has reached the device."""
         with self._lock:
             self._pending.setdefault(pc.code, pc)
 

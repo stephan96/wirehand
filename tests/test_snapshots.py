@@ -617,29 +617,34 @@ def test_the_snapshot_is_taken_by_confirm_change(data, monkeypatch, path, kw, st
         "rollback_staged" if "rollback" in path else "propose_change", "snapshot_saved", "confirm_change"]
 
 
-def test_a_refused_approval_takes_no_snapshot(data, monkeypatch):
+def test_a_missing_approval_takes_no_snapshot(data, monkeypatch):
     from app.approval import Approver, new_secret
+    from app.login import LocalLogin, hash_password
     monkeypatch.setattr(main, "pool", ChangePool())
+    monkeypatch.setattr(main, "login", LocalLogin("u", hash_password("p")))
     monkeypatch.setattr(main, "approver", Approver(secret=new_secret(), mode="totp"))
     r = client.post("/propose_change", json={"device": "r1", "config": "interface Loopback1"}, headers=H)
     code = r.text.split("Change ID: ")[1][:6]
-    assert client.post("/confirm_change", params={"code": code, "approval": "123"}, headers=H).status_code == 403
+    assert client.post("/confirm_change", params={"code": code}, headers=H).status_code == 403
     assert main.pool.ran == [] and left() == set()
 
 
-def test_not_sent_asks_for_a_new_approval_code(data, monkeypatch):
-    from app.approval import STEP_SECONDS, Approver, hotp, new_secret, normalize_secret
-    secret = new_secret()
+def test_not_sent_keeps_the_approval(data, monkeypatch):
+    """Nothing reached the device, and the lines cannot change: no new approval."""
+    from app.approval import Approver, new_secret
     pool = ChangePool()
     monkeypatch.setattr(pool, "snapshot", lambda dev, budget=None: (_ for _ in ()).throw(RuntimeError("no answer")))
     monkeypatch.setattr(main, "pool", pool)
-    monkeypatch.setattr(main, "approver", Approver(secret=secret, mode="totp"))
+    monkeypatch.setattr(main, "approver", Approver(secret=new_secret(), mode="totp"))
     r = client.post("/propose_change", json={"device": "r1", "config": "interface Loopback1"}, headers=H)
     code = r.text.split("Change ID: ")[1][:6]
-    otp = hotp(normalize_secret(secret), int(time.time() // STEP_SECONDS))
-    r = client.post("/confirm_change", params={"code": code, "approval": otp}, headers=H)
-    assert r.status_code == 502 and "NOT APPLIED" in r.text and "NEW 6-digit code" in r.text, r.text
+    main.changes.approve(main.changes.peek(code), "stephan")
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 502 and "NOT APPLIED" in r.text and "approval is kept" in r.text, r.text
     assert events()[-1]["event"] == "confirm_not_sent" and left() == set()
+    monkeypatch.setattr(main, "pool", ChangePool())
+    r = client.post("/confirm_change", params={"code": code}, headers=H)
+    assert r.status_code == 200 and "APPLIED" in r.text, r.text
 
 
 # -------------------------------------------------------- create_snapshot ---
@@ -725,8 +730,8 @@ def test_propose_inserts_and_marks_the_missing_quit(data, monkeypatch):
     assert "  + quit   (added: leaves 'interface Ethernet3/0/0')\n  + interface Ethernet3/0/1" in r.text, r.text
     assert "1 'quit' line(s) added" in r.text and "dropped from the end: 'quit'" in r.text
     code = r.text.split("Change ID: ")[1][:6]
-    assert main.changes.peek(code).lines == ["interface Ethernet3/0/0", " ip address 1.1.1.1 24", "quit",
-                                             "interface Ethernet3/0/1", " ip address 1.1.1.2 24"]
+    assert main.changes.peek(code).lines == ("interface Ethernet3/0/0", " ip address 1.1.1.1 24", "quit",
+                                             "interface Ethernet3/0/1", " ip address 1.1.1.2 24")
 
 
 def test_propose_schema_tells_the_model_how_to_write_huawei_views():

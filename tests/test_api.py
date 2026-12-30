@@ -175,12 +175,19 @@ print("SHARED IP WARNING OK")
 import time
 from app.approval import STEP_SECONDS, Approver, hotp, new_secret, normalize_secret
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fakes import PASSWORD, USER, approve, log_in
+from app.login import LocalLogin, hash_password
+
 secret = new_secret()
 main.approver = Approver(secret=secret, mode="totp", max_failures=3, lockout=60)
+main.login = LocalLogin(USER, hash_password(PASSWORD))
+browser = TestClient(main.app)          # the user's browser: a session, but no API key
+assert log_in(browser).status_code == 303
 main.pool = FakePool()
 
 p = c.post("/propose_change", json={"device": "r1", "config": "interface Loopback9\n description gated"}, headers=H)
-assert p.status_code == 200 and "STOP HERE" in p.text and "authenticator app" in p.text and "Change ID: " in p.text, p.text
+assert p.status_code == 200 and "STOP HERE" in p.text and "approval page" in p.text and "Change ID: " in p.text, p.text
 gated = change_id(p.text)
 
 r = c.post("/confirm_change", params={"code": gated}, headers=H)                      # self-confirm
@@ -191,14 +198,18 @@ assert any(x["code"] == gated for x in main.changes.list()), "a refused approval
 
 now = time.time()
 human = hotp(normalize_secret(secret), int(now // STEP_SECONDS))                      # user reads their app
-a = c.post("/confirm_change", params={"code": gated, "approval": human}, headers=H)
+r = c.post("/confirm_change", params={"code": gated, "approval": human}, headers=H)   # ... and sends it in the chat
+assert r.status_code == 403 and main.pool.configured == [], (r.status_code, r.text)
+assert approve(browser, gated, human).status_code == 303                              # ... enters it on the page
+a = c.post("/confirm_change", params={"code": gated}, headers=H)
 assert a.status_code == 200 and "APPLIED" in a.text, a.text
 assert main.pool.configured[-1][1] == ["interface Loopback9", " description gated"], main.pool.configured
 
 p2 = c.post("/propose_change", json={"device": "r1", "config": "interface Loopback8"}, headers=H)
 g2 = change_id(p2.text)
-r = c.post("/confirm_change", params={"code": g2, "approval": human}, headers=H)       # replay
+r = approve(browser, g2, human)                                                        # replay
 assert r.status_code == 403 and "already used" in r.text, r.text
+assert c.post("/confirm_change", params={"code": g2}, headers=H).status_code == 403
 assert len(main.pool.configured) == 1, main.pool.configured
 
 rb = c.post("/rollback_change", params={"device": "r1"}, headers=H)                    # rollback is gated too
@@ -221,7 +232,7 @@ assert a.status_code == 200 and "APPLIED" in a.text, a.text
 # ... and a missing/broken secret fails CLOSED, with a setup hint for the operator
 main.approver = Approver(secret="", mode="totp")
 p = c.post("/propose_change", json={"device": "r1", "config": "interface Loopback6"}, headers=H)
-r = c.post("/confirm_change", params={"code": change_id(p.text), "approval": "123456"}, headers=H)
+r = c.post("/confirm_change", params={"code": change_id(p.text)}, headers=H)
 assert r.status_code == 503 and "WIREHAND_TOTP_SECRET" in r.text, (r.status_code, r.text)
 
 log = c.get("/get_audit_log", params={"n": 200}, headers=H).text

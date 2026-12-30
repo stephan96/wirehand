@@ -11,8 +11,9 @@ Design rules (see README):
   * read path is always safe: hard refusals + blocklist, allow-list only on
     shell-like (Linux) devices, no privilege escalation
   * every write is two-stage (propose_change / rollback_change -> human
-    approval -> confirm_change), and the approval is a one-time code the model
-    cannot produce itself (app/approval.py) unless confirmation is switched off
+    approval -> confirm_change), and the approval is given outside the chat, for
+    one change, on a page the model has no access to (app/approval_page.py),
+    unless confirmation is switched off
   * output capped (~20k tokens) with server-side regex filter
 """
 from __future__ import annotations
@@ -26,16 +27,16 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import platforms, safety
-from .approval import Approver, ConfigError
+from . import approval_page, platforms, safety
+from .approval import Approver
 from .inventory import Inventory
+from .login import LocalLogin, SessionStore
 from .safety import DEFAULT_MAX_OUTPUT_CHARS, check_read_command, filter_lines, split_commands, truncate
 from . import state
-from .state import ChangeStore, audit, read_audit
+from .state import ChangeStore, PendingChange, audit, read_audit
 from .platforms import pending_prompt
 from . import transport
 from .transport import (AuthError, Budget, ConfigRejected, DeadlineExceeded, DeviceBusy, OutcomeUnknown, Pool,
@@ -56,6 +57,8 @@ inventory = Inventory()
 pool = Pool()
 changes = ChangeStore()
 approver = Approver()
+login = LocalLogin()              # who may open the approval page
+sessions = SessionStore()
 
 
 @asynccontextmanager
@@ -69,7 +72,11 @@ async def lifespan(app: FastAPI):
     elif approver.mode == "off":
         log.warning("WIREHAND_CONFIRM_MODE=off - the model can apply its own proposals without a human")
     else:
-        log.info("changes require a one-time approval code (WIREHAND_CONFIRM_MODE=totp)")
+        log.info("changes require approval on the approval page (WIREHAND_CONFIRM_MODE=totp)")
+    if approver.mode == "totp" and not login.configured:
+        log.warning("confirm_change will REFUSE every change: %s", login.setup_hint())
+    if approver.mode == "totp" and not approval_page.BASE_URL:
+        log.warning("WIREHAND_APPROVAL_URL is not set - tool answers cannot contain a working link to the approval page")
     plats = platforms.registry()   # raises PlatformError -> startup fails, which is the point
     log.info("platforms: %s (%s)", plats.summary(), plats.path)
     rules = safety.rules()   # raises RuleError -> startup fails, which is the point
@@ -111,7 +118,7 @@ def _prune_daily(stop: threading.Event) -> None:
 
 # Also the start of the description: Open WebUI shows that on mouse-over in the
 # chat's tool selection, so users see which version they are talking to.
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 
 app = FastAPI(
     title="wirehand",
@@ -128,8 +135,9 @@ app = FastAPI(
 
 # Browsers (Open WebUI / Onyx front-end) fetch /openapi.json directly and send a
 # CORS preflight first -> without this every OPTIONS request returns 405.
+# Not for the approval page, which no other origin may read.
 app.add_middleware(
-    CORSMiddleware,
+    approval_page.ApiOnlyCORSMiddleware,
     allow_origins=[o.strip() for o in os.environ.get("WIREHAND_CORS_ORIGINS", "*").split(",") if o.strip()],
     allow_methods=["*"],
     allow_headers=["*"],   # Open WebUI sends extra headers in the preflight; auth is enforced separately
@@ -215,7 +223,7 @@ def _read_timeout(t: ToolTimeout, dev, tool: str, **fields) -> HTTPException:
 
 def _require_reachable(dev, tool: str) -> None:
     """Staging sends nothing to the device, so a dead one would only be noticed
-    in confirm_change - after the user has typed in an approval code for it."""
+    in confirm_change - after the user has already approved the change."""
     if check_devices([dev]).get(dev.name):
         return
     audit("device_unreachable", dev.name, tool=tool)
@@ -257,13 +265,13 @@ def _snapshot_before(dev, pc, budget: Budget) -> None:
     pc.snapshot_path = str(path)
 
 
-def _still_staged(dev, pc) -> str:
+def _still_staged(pc) -> str:
     """The end of every answer to a confirm_change that sent nothing and put the
-    change back."""
-    again = ("Ask the user for a NEW 6-digit code from their authenticator app - the one just "
-             "used does not work twice - and call confirm_change again with it."
-             if approver.requires_approval(dev.confirm) else "Call confirm_change again.")
-    return f"NOT APPLIED. The change is still staged as {pc.code} until it expires. {again}"
+    change back. An approval is kept, see ChangeStore.restore()."""
+    again = ("The user's approval is kept, because nothing was sent: no new approval is needed. "
+             if pc.approved else "")
+    return (f"NOT APPLIED. The change is still staged as {pc.code} until it expires. {again}"
+            f"Tell the user; once the cause is gone, call confirm_change again.")
 
 
 def _not_sent(dev, pc, status: int, why: str) -> HTTPException:
@@ -274,7 +282,7 @@ def _not_sent(dev, pc, status: int, why: str) -> HTTPException:
     return HTTPException(status, (
         f"{why}. Nothing of the change was sent to {dev.name}: wirehand does not change a device it cannot "
         f"connect to or save the configuration of first. Check it with list_devices(check=true). "
-        f"{_still_staged(dev, pc)}"))
+        f"{_still_staged(pc)}"))
 
 
 def _before(dev, pc, what: str = "this change") -> str:
@@ -323,7 +331,7 @@ def _rejected_text(dev, pc, exc: ConfigRejected) -> str:
     return " ".join(parts) + f"\n\n{truncate(exc.output, 4000)}"
 
 
-def _next_step(dev, code: str) -> str:
+def _next_step(dev, pc) -> str:
     """What the model must do to get the staged change applied. In totp mode it
     cannot do it alone, and the text says so in the imperative the small models
     actually follow - the old 'Ask the user to approve. Then call confirm_change'
@@ -331,15 +339,49 @@ def _next_step(dev, code: str) -> str:
     human step, so the text does not pretend one exists."""
     if not approver.requires_approval(dev.confirm):
         return (f"Show the preview above to the user. If the user agrees in the chat, apply it "
-                f"with confirm_change(code='{code}'). No authenticator code is needed for this device.")
+                f"with confirm_change(code='{pc.code}'). No authenticator code is needed for this device.")
     return (
-        f"STOP HERE. This device needs approval by a human: the user must read the current "
-        f"6-digit code from their authenticator app and send it to you. You cannot generate, "
-        f"guess or remember that number, and a code you used before will not work again. "
-        f"If it is not in the user's NEXT message, ask for it and wait - do not call any tool. "
-        f"Once the user gives you the number, call confirm_change with change ID {code}: "
-        f"confirm_change(code='{code}', approval='<the 6 digits from the user>')."
+        f"STOP HERE and do not call any tool now. A human must approve this change outside the chat, on "
+        f"wirehand's approval page: {approval_page.link(pc.code)}\n"
+        f"Show the user the preview, the change ID {pc.code} and this link, unchanged, and ask them to approve "
+        f"it there and then to reply here, e.g. 'approved'. Never ask for a 6-digit authenticator code: "
+        f"it belongs on that page only, and a code sent in the chat approves nothing.\n"
+        f"AFTER the user's reply, call confirm_change(code='{pc.code}') and then verify the result with run_read."
     )
+
+
+def _target(dev) -> str:
+    """Platform and address of a device. Stored with a staged change, so that it
+    is not applied to another box that has got the same name in the meantime."""
+    return f"{dev.device_type}, {dev.host}:{dev.port}"
+
+
+def _needs_page_approval(pc: PendingChange) -> bool:
+    """Does the device of a staged change need an approval right now? Also yes
+    if the device is gone from the inventory."""
+    try:
+        return approver.requires_approval(inventory.get(pc.device).confirm)
+    except KeyError:
+        return True
+
+
+def _require_approval(dev, pc: PendingChange) -> None:
+    """HTTPException unless this change may be applied: the user has approved
+    exactly this one on the approval page, or its device needs no approval."""
+    if pc.approved or not approver.requires_approval(dev.confirm):
+        return
+    # Fail closed: without a login or a secret nobody can approve anything.
+    for part in (approver, login):
+        if not part.configured:
+            audit("confirm_denied", dev.name, code=pc.code, reason="approval not configured")
+            raise HTTPException(503, f"NOT APPLIED - {part.setup_hint()}")
+    audit("confirm_denied", dev.name, code=pc.code, reason="not approved on the approval page")
+    raise HTTPException(403, (
+        f"NOT APPLIED - the user has not approved change {pc.code} on wirehand's approval page. A reply or a "
+        f"code in the chat approves nothing. The change is still staged as {pc.code} until it expires. Give "
+        f"the user this link: {approval_page.link(pc.code)}\n"
+        f"Then stop and wait. Do not call confirm_change again until the user says that they have approved "
+        f"it there, and never ask for a 6-digit code."))
 
 
 def _confirm_label(dev) -> str:
@@ -357,8 +399,8 @@ def _confirm_label(dev) -> str:
          summary="List all devices you may work with",
          description=(
              "Returns device names, platform and access level (ro = read only, rw = changes allowed). "
-             "CONFIRM says what applying a change needs: totp = the user must give you a 6-digit "
-             "authenticator code for confirm_change; off = no authenticator code needed; confirm_change "
+             "CONFIRM says what applying a change needs: totp = the user must approve it on wirehand's "
+             "approval page, outside the chat; off = no approval page needed; confirm_change "
              "only needs the change ID; "
              "- = read-only device. "
              "Call this first if you do not know the exact device name. "
@@ -556,9 +598,11 @@ class ProposeIn(BaseModel):
           description=(
               "Step 1 of 2 for any change. Shows a preview and returns a 6-character change ID. "
               "NOTHING is applied yet. No snapshot is needed first: confirm_change saves one itself. "
-              "Show the preview to the user, then apply it with confirm_change and that change ID. "
-              "Whether the user must additionally give a 6-digit authenticator code depends on the "
-              "device's CONFIRM mode (see list_devices); the response says which. "
+              "Show the preview to the user. If the response contains a link to the approval page, pass "
+              "it on and STOP: wait for the user's reply, then call confirm_change with the change ID "
+              "and verify the result with run_read. Never ask for an authenticator code in the chat. "
+              "Whether an approval is needed depends on the device's CONFIRM mode (see list_devices); "
+              "the response says which. "
               "Change IDs are single-use and expire after 10 minutes. "
               "Examples: propose_change(device='r1', config='interface Loopback10\\n description test\\n ipv4 address 10.0.0.10/32', reason='add test loopback') | "
               "maintenance: propose_change(device='ne1', config='reset ospf process 1', mode='exec', reason='restart OSPF after area change')"
@@ -612,6 +656,7 @@ def propose_change(body: ProposeIn) -> str:
     # against a snapshot's line-set; on hierarchical configs the same 'set ...' line can
     # exist under a different section, which made the preview claim changes were
     # already present. Honest beats clever here.)
+    notes: list[str] = []
     if body.mode == "exec":
         preview = "Maintenance commands (user/exec view):\n" + "\n".join(f"  > {ln}" for ln in lines)
     elif plat.shell:
@@ -621,20 +666,23 @@ def propose_change(body: ProposeIn) -> str:
             f"  + {ln}" + (f"   (added: leaves {added[i]!r})" if i in added else "")
             for i, ln in enumerate(lines))
         if added:
-            preview += (f"\n({len(added)} '{plat.close_cmd}' line(s) added - this device rejects a line "
-                        f"that does not belong to the current view)")
+            notes.append(f"({len(added)} '{plat.close_cmd}' line(s) added - this device rejects a line "
+                         f"that does not belong to the current view)")
         if plat.retry_rx and len(lines) > 1:
-            preview += (f"\n(if the device does not know a line inside a sub-view, wirehand leaves the view "
-                        f"with '{plat.close_cmd}' and sends the line again - the result lists every one)")
+            notes.append(f"(if the device does not know a line inside a sub-view, wirehand leaves the view "
+                         f"with '{plat.close_cmd}' and sends the line again - the result lists every one)")
         if dropped:
-            preview += (f"\n(dropped from the end: {', '.join(repr(d) for d in dropped)} - "
-                        f"the tool leaves config mode itself)")
-    pc = changes.create(dev.name, lines, preview, mode=body.mode)
+            notes.append(f"(dropped from the end: {', '.join(repr(d) for d in dropped)} - "
+                         f"the tool leaves config mode itself)")
+        preview = "\n".join([preview, *notes])
+        notes.append("(around these lines wirehand sends what the platform needs to enter configuration "
+                     "mode and to commit or save)")
+    pc = changes.create(dev.name, lines, preview, mode=body.mode, target=_target(dev), reason=body.reason, notes=notes)
     audit("propose_change", dev.name, code=pc.code, lines=lines, reason=body.reason, mode=body.mode)
     return (
         f"STAGED, NOT APPLIED. Change ID: {pc.code}  (device {dev.name}, expires in 10 min)\n"
         f"{_snapshot_plan(dev)}\n\n{preview}\n\n"
-        + _next_step(dev, pc.code)
+        + _next_step(dev, pc)
     )
 
 
@@ -644,22 +692,17 @@ def propose_change(body: ProposeIn) -> str:
               "Step 2 of 2. Applies the staged change identified by the change ID from propose_change "
               "or rollback_change: saves a snapshot of the current configuration, then sends the "
               "change, commits/saves it and returns the device output. If the snapshot fails, nothing "
-              "is applied. Most devices "
-              "additionally require `approval`: the current 6-digit one-time code from the USER's "
-              "authenticator app, which only the user can read. Never call this tool with an "
-              "approval you made up, remembered from an earlier change, or derived yourself - it "
-              "will be refused and the attempt is logged. If the user has not sent you a fresh "
-              "6-digit code, ask for it instead of calling this tool. "
-              "Example: confirm_change(code='A1B2C3', approval='481502')"
+              "is applied. Most devices additionally require that the USER has approved this change on "
+              "wirehand's approval page. Call this tool only after the user has replied to your proposal. "
+              "Without the approval it answers 403 with the link to the page and the change stays "
+              "staged: pass the link on and wait, do not retry on your own. There is no place for an "
+              "authenticator code here - never ask for one. Afterwards verify the result with run_read. "
+              "Example: confirm_change(code='A1B2C3')"
           ), dependencies=[Depends(auth)])
 def confirm_change(
     code: str = Query(..., min_length=6, max_length=6, description="6-character change ID from propose_change / rollback_change"),
-    approval: str = Query("", description=(
-        "The current 6-digit code from the USER's authenticator app, exactly as the user sent it. "
-        "It changes every 30 seconds and each code works only once. You cannot compute or recall "
-        "it - if the user did not just give it to you, do not call this tool.")),
 ) -> str:
-    # peek, not pop: a wrong approval must not throw the staged change away.
+    # peek, not pop: a missing approval must not throw the staged change away.
     try:
         pc = changes.peek(code)
     except KeyError as exc:
@@ -667,20 +710,14 @@ def confirm_change(
     dev = _device(pc.device)
     if not dev.writable:
         raise HTTPException(403, f"device '{dev.name}' is read-only (access=ro)")
-    if approver.requires_approval(dev.confirm):
-        try:
-            verdict = approver.verify(approval)
-        except ConfigError as exc:
-            audit("confirm_denied", dev.name, code=pc.code, reason="approval not configured")
-            raise HTTPException(503, str(exc))
-        if not verdict.ok:
-            audit("confirm_denied", dev.name, code=pc.code, reason=verdict.reason, approval_given=bool(approval.strip()))
-            raise HTTPException(403, (
-                f"NOT APPLIED - {verdict.reason}. The change is still staged as {pc.code} until it "
-                f"expires. Ask the user for the current 6-digit code from their authenticator app "
-                f"and call confirm_change again with it. Do not retry with a number you invented."))
+    if pc.target != _target(dev):
+        audit("confirm_denied", dev.name, code=pc.code, reason="device changed after staging")
+        raise HTTPException(409, (
+            f"NOT APPLIED - '{dev.name}' is a different device now ({_target(dev)}) than when the change was "
+            f"staged ({pc.target}). Nothing was sent. Tell the user and stage the change again."))
+    _require_approval(dev, pc)
     try:
-        pc = changes.pop(code)   # consume only once the approval holds
+        pc = changes.pop(code)   # single use; consumed only once the approval holds
     except KeyError as exc:
         raise HTTPException(404, str(exc))
     sending = threading.Event()     # not set = the device has not seen any of the change
@@ -693,15 +730,15 @@ def confirm_change(
 
     def apply(budget):
         if pc.mode == "rollback" and dev.platform.rollback_in_config:
-            return pool.configure(dev, pc.lines, commit=True, budget=budget)
+            return pool.configure(dev, list(pc.lines), commit=True, budget=budget)
         if pc.mode in ("exec", "rollback"):
             # prompts="yes": a human approved this operation, so a device that asks
             # "Continue? [Y/N]" gets its answer instead of stalling the session.
             # idempotent=False: never re-send a change command after an error.
-            res = pool.run(dev, pc.lines, timeout=transport.CHANGE_CMD_TIMEOUT, prompts="yes",
+            res = pool.run(dev, list(pc.lines), timeout=transport.CHANGE_CMD_TIMEOUT, prompts="yes",
                            idempotent=False, budget=budget)
             return "\n".join(f"> {c}\n{o}" for c, o in res)
-        return pool.configure(dev, pc.lines, commit=dev.platform.commits, budget=budget)
+        return pool.configure(dev, list(pc.lines), commit=dev.platform.commits, budget=budget)
 
     try:
         out = _within(DEADLINE_CONFIRM, work)
@@ -731,7 +768,7 @@ def confirm_change(
             pc.snapshot_path = ""
         changes.restore(pc)
         audit("device_busy", dev.name, tool="confirm_change", code=pc.code)
-        raise HTTPException(409, f"{exc} {_still_staged(dev, pc)}")
+        raise HTTPException(409, f"{exc} {_still_staged(pc)}")
     except ConfigRejected as exc:
         audit("confirm_rejected", dev.name, code=pc.code, line=exc.index + 1, rejected=exc.line,
               error=exc.error, state=exc.state, saved=dev.platform.finish == "none")
@@ -763,7 +800,7 @@ def confirm_change(
             f"user - it needs a fix on the wirehand host (the prompt is unknown to the "
             f"'prompts' in config/platforms/), not another attempt.\n\n{truncate(out, 4000)}"))
     audit("confirm_change", dev.name, code=pc.code, lines=pc.lines, mode=pc.mode,
-          approval=approver.mode_for(dev.confirm))
+          approval=approver.mode_for(dev.confirm), approved_by=pc.approved_by)
     saved = f" {_before(dev, pc)}" if pc.snapshot_path else ""
     if pc.mode == "rollback":
         return truncate(f"ROLLED BACK on {dev.name} (change ID {code}). The device is back to the state "
@@ -785,9 +822,9 @@ def confirm_change(
           description=(
               "Step 1 of 2, exactly like propose_change: on IOS-XR / Huawei VRPv8 / Junos this STAGES "
               "a native rollback of the last commit and returns a 6-character change ID - "
-              "nothing is undone yet. Show the preview to the user, then apply it with confirm_change "
-              "and that change ID. Whether the user must additionally give a 6-digit authenticator "
-              "code depends on the device's CONFIRM mode (see list_devices). On platforms without a native rollback it "
+              "nothing is undone yet. Show the preview to the user. If the response contains a link to "
+              "the approval page, pass it on and STOP: wait for the user's reply, then call "
+              "confirm_change with that change ID and verify the result with run_read. On platforms without a native rollback it "
               "changes nothing and returns the snapshot taken before the last APPLIED change instead, "
               "so you can derive a corrective propose_change from it. "
               "Example: rollback_change(device='r1')"
@@ -812,12 +849,12 @@ def rollback_change(device: str = Query(..., description="Device name")) -> str:
     _require_reachable(dev, "rollback_change")
     where = "configuration mode, then commit" if dev.platform.rollback_in_config else "user/exec view"
     preview = f"Rollback commands ({where}):\n" + "\n".join(f"  > {c}" for c in cmds)
-    pc = changes.create(dev.name, cmds, preview, mode="rollback")
+    pc = changes.create(dev.name, cmds, preview, mode="rollback", target=_target(dev))
     audit("rollback_staged", dev.name, code=pc.code, lines=cmds)
     return (
         f"STAGED, NOT APPLIED. Change ID: {pc.code}  (device {dev.name}, expires in 10 min)\n"
         f"This undoes the last commit on {dev.name}. {_snapshot_plan(dev)}\n\n{preview}\n\n"
-        + _next_step(dev, pc.code)
+        + _next_step(dev, pc)
     )
 
 
@@ -1014,9 +1051,15 @@ def get_audit_log(device: str = Query("", description="Optional device name"), n
 @app.get("/health", include_in_schema=False)
 def health():
     return {"status": "ok", "devices": len(inventory.all()), "pending_changes": len(changes.list()),
-            "confirm_mode": approver.mode, "approval_ready": approver.configured}
+            "confirm_mode": approver.mode, "approval_ready": approver.configured and login.configured}
 
 
 @app.get("/pending", include_in_schema=False, dependencies=[Depends(auth)])
 def pending():
     return changes.list()
+
+
+# --------------------------------------------------------- approval page --
+
+app.include_router(approval_page.build_router(lambda: approval_page.Services(
+    changes=changes, approver=approver, login=login, sessions=sessions, needs_code=_needs_page_approval)))

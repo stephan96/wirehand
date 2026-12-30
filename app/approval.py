@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Stephan Baenisch
 # SPDX-License-Identifier: Apache-2.0
-"""Human approval for confirm_change.
+"""One-time codes: how a human proves they approve a staged change.
 
 The problem this solves: the change ID from propose_change travels back
 to the model, so a model that decides to approve on the user's behalf just calls
@@ -14,16 +14,16 @@ No wording in the tool description or the system prompt can stop that. Anything
 the model is told it can ignore, and anything the model is shown it can replay.
 An approval is only worth something if it requires a secret the model never sees.
 
-That secret is a TOTP (RFC 6238) from the operator's authenticator app: the model
-has to ask a human for the number, it expires after a couple of minutes, and it is consumed
-on first use so it cannot be replayed onto a second staged change. A *static*
-passphrase in .env would not do - the first time a human types it into the chat,
-the model has it in its context and can reuse it forever.
+That secret is a TOTP (RFC 6238) from the operator's authenticator app. The user
+enters it on the approval page (app/approval_page.py), next to the change it is
+for, and never in the chat: a code says nothing about WHICH change it was read out
+for, so whoever relays it could use it for another one (#65). Each code is consumed
+on first use and cannot approve a second change.
 
 TOTP is HMAC-SHA1 over a time counter, so this needs no third-party dependency.
 
 Modes (WIREHAND_CONFIRM_MODE, per-device override `confirm:` in inventory.yaml):
-  totp - confirm_change additionally requires a current one-time code (default)
+  totp - confirm_change applies only what was approved on the approval page (default)
   off  - no approval required; the model may confirm its own proposal
 """
 from __future__ import annotations
@@ -42,10 +42,9 @@ MODES = ("totp", "off")
 CONFIRM_MODE = (os.environ.get("WIREHAND_CONFIRM_MODE") or "totp").strip().lower()
 TOTP_SECRET = (os.environ.get("WIREHAND_TOTP_SECRET") or "").strip()
 STEP_SECONDS = 30
-# How long a code is still accepted after the app stopped showing it. The user
-# needs a moment to read the number out, and a local model may think for a minute
-# or two before it calls confirm_change - a 30 s window loses that race. Codes stay
-# single-use and guesses still lock out, so a longer window costs little.
+# How long a code is still accepted after the app stopped showing it: time to type
+# it in, and room for a phone clock that is behind. Codes stay single-use and
+# guesses still lock out, so a longer window costs little.
 MAX_AGE_SECONDS = int(os.environ.get("WIREHAND_APPROVAL_MAX_AGE", "120"))
 # Codes from the *future* are only a clock-drift allowance (phone clock ahead).
 SKEW_STEPS = int(os.environ.get("WIREHAND_APPROVAL_SKEW_STEPS", "1"))
@@ -164,9 +163,9 @@ class Approver:
             locked = self._locked_for(now)
             if locked:
                 return ApprovalResult(False, f"too many wrong approval codes - locked for {locked}s", locked)
-            if not digits.isdigit() or len(digits) != 6:
+            if not (digits.isascii() and digits.isdigit()) or len(digits) != 6:
                 self._failures.append(now)
-                return ApprovalResult(False, "approval must be the current 6-digit code from the user's authenticator app")
+                return ApprovalResult(False, "enter the current 6-digit code from your authenticator app")
             counter = int(now // STEP_SECONDS)
             oldest = counter - -(-self.max_age // STEP_SECONDS)      # ceil
             for c in range(oldest, counter + self.skew_steps + 1):
@@ -176,7 +175,7 @@ class Approver:
                 if hmac.compare_digest(hotp(self._key, c), digits):
                     if c in self._used:
                         self._failures.append(now)
-                        return ApprovalResult(False, "this approval code was already used - each change needs a fresh one")
+                        return ApprovalResult(False, "this approval code was already used - each change needs a fresh one, wait for the next")
                     self._used[c] = now
                     horizon = self.max_age + STEP_SECONDS * (self.skew_steps + 2)
                     self._used = {k: t for k, t in self._used.items() if now - t < horizon}
@@ -185,7 +184,7 @@ class Approver:
             self._failures.append(now)
             left = self.max_failures - len(self._failures)
             return ApprovalResult(False, (f"approval code is not valid - wrong, or expired (a code is accepted for {self.max_age}s "
-                                         f"after the app stops showing it). Ask the user for the current code. "
+                                         f"after the app stops showing it). Enter the current one. "
                                          f"{max(left, 0)} attempt(s) left before lockout"))
 
 

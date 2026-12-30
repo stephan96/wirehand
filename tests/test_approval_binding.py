@@ -31,6 +31,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import main, state  # noqa: E402
 from app.approval import STEP_SECONDS, Approver, hotp, new_secret, normalize_secret  # noqa: E402
+from app.login import LocalLogin, hash_password  # noqa: E402
+from fakes import PASSWORD, USER  # noqa: E402
 
 API = {"Authorization": "Bearer k"}
 client = TestClient(main.app)
@@ -70,6 +72,7 @@ def secret(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "check_devices", lambda devs: {d.name: True for d in devs})
     monkeypatch.setattr(main, "pool", RecordingPool())
     monkeypatch.setattr(main, "approver", Approver(secret=secret, mode="totp", max_age=120))
+    monkeypatch.setattr(main, "login", LocalLogin(USER, hash_password(PASSWORD)))
     return secret
 
 
