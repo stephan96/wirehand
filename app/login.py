@@ -235,7 +235,8 @@ def _main() -> None:
         raise SystemExit(f"the password needs at least {MIN_PASSWORD_LENGTH} characters")
     print(f"WIREHAND_APPROVAL_USER={user}")
     print(f"WIREHAND_APPROVAL_PASSWORD_HASH={hash_password(password)}")
-    print("\nPut these lines in .env (chmod 600), then `docker compose up -d`.", file=sys.stderr)
+    if not args.password_stdin:         # a script, such as install.sh, stores them itself
+        print("\nPut these lines in .env (chmod 600), then `docker compose up -d`.", file=sys.stderr)
 
 
 if __name__ == "__main__":

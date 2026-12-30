@@ -162,7 +162,9 @@ def _csrf_field(session: Session) -> str:
 def _change_card(change: PendingChange, needs_code: bool, session: Session) -> str:
     """One staged change, and below it either its state or its own code field."""
     lines = "".join(f"<li>{_text(line)}</li>" for line in change.lines)
-    reason = _text(change.reason) if change.reason else "-"
+    reason = "-"
+    if change.reason:
+        reason = f'{_text(change.reason)}<br><small class="warn">Written by the model, not checked by wirehand.</small>'
     if change.approved:
         action = ('<p class="good">Approved. Reply in the chat (for example "approved"), '
                   'then the model applies it.</p>')
@@ -179,7 +181,7 @@ def _change_card(change: PendingChange, needs_code: bool, session: Session) -> s
 <dl><dt>Device</dt><dd>{_text(change.device)} ({_text(change.target)})</dd>
 <dt>Mode</dt><dd>{_text(change.mode)}</dd>
 <dt>Expires in</dt><dd>{_remaining(change)}</dd>
-<dt>Reason</dt><dd>{reason}<br><small class="warn">Written by the model, not checked by wirehand.</small></dd></dl>
+<dt>Reason</dt><dd>{reason}</dd></dl>
 <p>Exactly these {len(change.lines)} line(s) are sent:</p><ol>{lines}</ol>{note}{action}</article>"""
 
 
