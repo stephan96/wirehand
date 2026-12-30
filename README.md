@@ -2,7 +2,7 @@
 
 *LLM-driven network operations, with human approval for every change.*
 
-**Version:** 0.8.0 · **License:** [Apache-2.0](LICENSE)
+**Version:** 0.8.0 · [Release notes](CHANGELOG.md) · **License:** [Apache-2.0](LICENSE)
 
 ## Contents
 
@@ -25,6 +25,7 @@
   - [`config/safety/` - read-path rules per device type](#configsafety---read-path-rules-per-device-type)
   - [`config/platforms/` - how wirehand works with each device type](#configplatforms---how-wirehand-works-with-each-device-type)
   - [Adding a device type](#adding-a-device-type)
+- [HTTPS](#https)
 - [Connecting the front-ends](#connecting-the-front-ends)
   - [Open WebUI](#open-webui)
   - [Onyx](#onyx)
@@ -195,7 +196,7 @@ the quick start below step by step and asks before every change:
 3. creates `.env` with a random API key, asks for the containerlab folder and the approval mode
 4. offers to install containerlab if it is missing (default: no)
 5. builds the image, sets up the approval codes (as a QR code, or as text without `qrencode`)
-   and the login and address of the approval page, starts wirehand
+   the login of the approval page and the address of this host, starts wirehand
 6. checks `/health` and `list_devices`
 7. adds devices to the inventory, if you want
 
@@ -235,15 +236,18 @@ chmod 600 .env config/inventory.yaml
 
 docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)
 docker compose up -d
-curl -H "Authorization: Bearer $(grep WIREHAND_API_KEY .env | cut -d= -f2)" \
-     http://localhost:8110/list_devices
+curl -k -H "Authorization: Bearer $(grep WIREHAND_API_KEY .env | cut -d= -f2)" \
+     https://localhost:8110/list_devices
 ```
 
-The two `.env` lines to set at least:
+(`-k` skips the certificate check, which is fine for `localhost` only; see [HTTPS](#https).)
+
+The `.env` lines to set at least:
 
 ```bash
 WIREHAND_API_KEY=change-me-long-random-string
 WIREHAND_CLAB_DIR=/home/<user>/containerlabs   # host folder with your containerlab topologies
+WIREHAND_URL=https://192.0.2.10:8110           # address your browser and front-end reach this host under
 ```
 
 With a containerlab lab of three XRd routers deployed, the `curl` returns:
@@ -264,14 +268,14 @@ To let an LLM use the tools, register wirehand in your front-end; see
 [Connecting the front-ends](#connecting-the-front-ends).
 
 If you want to start without an LLM, have a look at [CURL_Examples.md](CURL_Examples.md):
-every tool is a plain HTTP endpoint. For example, a read-only command on one of the
+every tool is a simple HTTPS endpoint. For example, a read-only command on one of the
 routers:
 
 ```bash
-export WH=http://localhost:8110
+export WH=https://localhost:8110
 export AUTH="Authorization: Bearer $(grep WIREHAND_API_KEY .env | cut -d= -f2)"
 
-curl -s -H "$AUTH" --get \
+curl -sk -H "$AUTH" --get \
   --data-urlencode "device=wirehand-lab-xrd-xrd1" \
   --data-urlencode "commands=show lldp neighbors" \
   $WH/run_read
@@ -316,8 +320,8 @@ docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)
 docker compose up -d
 
 # smoke test (replace the key):
-curl -H "Authorization: Bearer $(grep WIREHAND_API_KEY .env | cut -d= -f2)" \
-     http://localhost:8110/list_devices
+curl -k -H "Authorization: Bearer $(grep WIREHAND_API_KEY .env | cut -d= -f2)" \
+     https://localhost:8110/list_devices
 docker logs wirehand | grep "device(s)"          # one line per discovered lab
 ```
 
@@ -358,162 +362,11 @@ tar xzf wirehand-<version>.tar.gz -C ~/docker    # safe: .env and config/invento
 cd ~/docker/wirehand
 docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)
 docker compose up -d
-curl -s http://localhost:8110/openapi.json | grep -o '"version": *"[^"]*"'
+curl -sk https://localhost:8110/openapi.json | grep -o '"version": *"[^"]*"'
 ```
 
-**Upgrading to 0.5.0 needs one decision.** Changes now require a one-time approval code
-by default, so `confirm_change` answers 503 until you either set `WIREHAND_TOTP_SECRET`
-(`docker exec wirehand python -m app.approval --new`) or set `WIREHAND_CONFIRM_MODE=off`
-to keep the old behaviour. Reading, proposing and staging keep working either way -
-only the apply step is gated.
-
-`curl -s http://localhost:8110/health` shows `confirm_mode` and `approval_ready`.
-
-**Upgrading to 0.6.0:** every tool call now has an overall deadline of 60 s (see
-"Timeouts and unknown outcomes"). What changes for existing setups:
-
-- The front-end's tool timeout must be **longer than 60 s**, or it gives up before
-  wirehand answers.
-- `WIREHAND_CMD_TIMEOUT` defaults to 45 (was 60). If you set it to 60 or more, startup logs
-  a warning, because the deadline then always cuts that step off first.
-- New answers: HTTP 504 when a deadline runs out, HTTP 409 when a device is still busy
-  with another call (nothing sent), and HTTP 502 `NOT CONFIRMED - OUTCOME UNKNOWN` when a
-  change step fails after it was sent. Before, a failed exec/rollback command was retried
-  once and could still be reported as `EXECUTED` / `ROLLED BACK`.
-
-**Upgrading to 0.6.3:** two new read tools, `list_snapshots` and `get_snapshot`, and an
-automatic snapshot cleanup (see "Audit log & snapshots"). Behaviour changes:
-
-- **Cleanup instead of "last 20 files".** Per device, snapshots of never-applied changes
-  are removed after 7 days, all snapshots after 90 days, and beyond 20 the oldest go -
-  except the snapshot of the last applied change and those of pending or outcome-unknown
-  changes. On the first start after the update this can remove old snapshots at once;
-  copy `/app/data` out first if you want to keep them (`docker cp wirehand:/app/data ./backup`),
-  or set the three `WIREHAND_SNAPSHOT_*` variables to `0`.
-- **`rollback_change` without a native rollback** (IOS/XE/NX-OS, EOS, VRP5, FortiGate) now
-  returns the snapshot of the last **applied** change, not the newest snapshot (which could
-  belong to a proposal that was never applied). With no applied change it says so instead
-  of falling back to the newest one.
-- **Linux saves no placeholder snapshots any more.** `propose_change` says that backups are
-  part of the change; the audit entry has `snapshot=""`. Existing placeholder files are
-  marked in `list_snapshots` and removed by the cleanup.
-- `confirm_change` answers name the pre-change snapshot by name, with the `get_snapshot`
-  call to read it, instead of a file path.
-
-**Upgrading to 0.8.0 needs a login.** Changes are now approved on a web page, no longer with
-a code in the chat (issue #65): a code for change A could also apply change B. Until the
-login exists, `confirm_change` answers 503 on every `totp` device. Reading and proposing keep
-working, and `confirm: off` devices are not affected.
-
-1. Create the login and put the two printed lines into `.env`:
-   `docker exec -it wirehand python -m app.login --new`
-   (`./install.sh up` asks for it and for the address in step 2.)
-2. Set `WIREHAND_APPROVAL_URL` in `.env` to the address your browser reaches wirehand under,
-   e.g. `http://192.0.2.10:8110`, then run `docker compose up -d`. Bookmark `<that address>/approval`.
-3. Replace the system prompt in the front-end (see "Connecting the front-ends") and refresh
-   the tool server there: `confirm_change` has no `approval` parameter any more. A code sent in
-   the chat approves nothing.
-4. Alert workflows that waited for a code as a reply: post the link from the
-   `propose_change` answer instead, and let the reply only wake the model up.
-
-An existing `WIREHAND_TOTP_SECRET` and the entry in your authenticator app stay valid.
-
-New audit events: `change_approved`, `approval_denied`, `approval_login` and
-`approval_login_failed`. After `DEVICE BUSY` or a failed snapshot, no new code is needed.
-
-**Upgrading to 0.7.1:** bug fixes.
-
-- **Junos: `rollback_change` works** (issue #57). It waited for the operational prompt after
-  `configure`, timed out and ended in `OUTCOME UNKNOWN`. The rollback now runs in
-  configuration mode and is committed like any other change.
-- **Junos: changes use `configure exclusive`.** Uncommitted lines are discarded when the
-  session ends, even if the connection breaks. While another user has uncommitted
-  changes, Junos refuses it: `confirm_change` answers 409 `DEVICE BUSY`, nothing is sent
-  and the change stays staged.
-- **IOS-XR and Junos: a rejected line stops the change** (issue #58). Before, the
-  remaining lines were committed and reported as `APPLIED`. Now `confirm_change` answers
-  422 `NOT APPLIED`, names the line and discards the candidate (see "Rejected config
-  lines").
-- **IOS-XE and FortiOS: the same check** (issue #62). These devices have no candidate, so
-  the answer can be `PARTIALLY APPLIED`: on IOS-XE the lines before the rejected one are
-  active but not saved, on FortiOS the entries completed before it are active and saved.
-  IOS, NX-OS and EOS do not detect rejected lines yet: read the device output below
-  `APPLIED` there.
-- **Commands that ask `[confirm]` are answered** (issue #63), e.g. `clear counters` on
-  IOS-XE and IOS-XR. Before, they ended in `OUTCOME UNKNOWN` after 45 s. The read path
-  still declines such a question.
-- **Reusing a session sends nothing to the device** (issue #59). The NUL byte Netmiko's
-  `is_alive()` writes made FortiGate reads on an open session time out first (~13 s), and a `mode='exec'`
-  change on an open session end in `OUTCOME UNKNOWN`.
-- New keys in `config/platforms/`: `change.config_command`, `change.rollback_in_config`,
-  `change.config_errors.verify` and `change.config_errors.applied_by`. If you keep your own copy of the directory, take the new
-  `cisco_xr.yaml`, `cisco_xe.yaml`, `juniper_junos.yaml` and `fortinet.yaml` - with the old
-  ones #57, #58 and #62 stay.
-
-**Upgrading to 0.7.0:** the configuration snapshot moves from `propose_change` /
-`rollback_change` to `confirm_change`, and there is a new tool, `create_snapshot`. What
-changes:
-
-- **`confirm_change` takes the snapshot**, right before it applies the change and without
-  letting another wirehand call in between. Before, every proposal left a snapshot behind,
-  also when it was never confirmed, and a snapshot could be up to 10 minutes older than
-  the change it belongs to.
-- **No snapshot, no change.** If connecting or the snapshot fails, `confirm_change` answers
-  `NOT APPLIED` (504 / 502, audit `confirm_not_sent`) and sends nothing. The change stays
-  staged under the same change ID; in totp mode it needs a **new** approval code. An error
-  message or empty output is no longer saved as if it were the configuration.
-- **`WIREHAND_DEADLINE_CONFIRM` now covers snapshot and change together** (still 60 s, so
-  the front-end timeout stays as it is). Raise both for devices with a long configuration
-  *and* a slow commit. `WIREHAND_DEADLINE_PROPOSE` is gone; remove it from `.env`.
-- **`propose_change` and `rollback_change` no longer log in to the device.** They only test
-  the SSH port (`WIREHAND_CHECK_TIMEOUT`, 2 s) and answer 502 if it does not respond. Wrong
-  credentials show up in `confirm_change` (401), which uses up the change ID.
-- **`create_snapshot(device, reason)`** saves the current configuration on demand.
-- Audit: new events `snapshot_saved`, `create_snapshot`, `confirm_not_sent` and
-  `device_unreachable`; `propose_timeout` is gone, and `propose_change` / `rollback_staged`
-  no longer have a `snapshot` field. Snapshots from older versions stay readable and keep
-  their status.
-- Toggle the tool server in Open WebUI so the model sees the new tool, and add
-  `create_snapshot` to your system prompt if it lists the tools.
-
-**Upgrading to 0.6.7:** adds the [installer](#installer). Nothing changes for existing setups.
-
-**Upgrading to 0.6.6:** fixes the `quit` lines 0.6.5 inserted into Huawei changes
-written without indentation. 0.6.5 guessed where a view starts from a list of
-command patterns (`close_views.openers`). The list matched interface commands such as
-`isis ipv6 enable 1` or `isis cost 100` as if they opened the `isis` view, so a `quit`
-before them left the interface. With `mpls`, the same line exists in interface and system
-view, and the wrongly inserted `quit` would have been accepted. What changes:
-
-- A change without indentation gets no `quit` lines at propose time any more. At
-  apply time, a line the device rejects as `Unrecognized command` inside a sub-view is
-  sent again after `quit`, up to system-view (VRP's own behaviour outside mmi-mode).
-  The device decides where a line belongs; there is no list of commands. The
-  `confirm_change` answer lists every `quit` sent this way.
-- Indented changes are unchanged: the preview still shows the inserted `quit` lines.
-- `change.close_views.openers` is gone; the new keys are `close_views.retry_on` and
-  `close_views.view_prompt`. If you keep your own copy of `config/platforms/`, take the
-  new `huawei.yaml` and `huawei_vrpv8.yaml`: a file that still has `openers` fails to load.
-
-**Upgrading to 0.6.5:** on Huawei VRP8 and VRP5 a config line the device rejects
-(`Error: ...`) now stops the change. Before, wirehand sent the remaining lines anyway,
-committed/saved and reported `APPLIED` - in mmi-mode the lines after a rejected
-`interface Y` then landed on the previous interface (issue #47). What changes:
-
-- `confirm_change` answers HTTP 422 `NOT APPLIED` (VRP8: nothing committed, the
-  candidate is discarded) or `PARTIALLY APPLIED` (VRP5: the lines before the rejected
-  one are active but not saved) and logs `confirm_rejected`.
-- Config lines go to these devices one at a time. This costs no time: Netmiko already
-  waits for each line's echo and prompt in a batch (measured on NE40E: 0.025 s per line
-  either way; the commit takes 7-14 s).
-- `propose_change` inserts the `quit` lines mmi-mode needs between sub-views and marks
-  them in the preview (see "Missing quit lines").
-- The `propose_change` tool description asks for Huawei changes indented like
-  `display current-configuration` - toggle the tool server in Open WebUI so the model
-  sees it.
-- New keys `change.config_errors` and `change.close_views` in `config/platforms/`. If you keep your own copy of
-  `config/platforms/`, take the new `huawei.yaml` and `huawei_vrpv8.yaml` - without the
-  keys the old behaviour stays.
+**Read the [release notes](CHANGELOG.md) before updating.** Some versions need a step from you,
+e.g. 0.8.0: HTTPS and a login for the approval page. `curl -sk https://localhost:8110/health` shows `confirm_mode` and `approval_ready`.
 
 **Open WebUI caches the tool description: after an update, toggle the tool-server entry
 off/on (or re-add it) so the model sees the new tool descriptions.**
@@ -529,7 +382,8 @@ WIREHAND_TOTP_SECRET=JBSWY3DPEHPK3PXP...      # docker exec wirehand python -m a
 WIREHAND_APPROVAL_MAX_AGE=120                 # seconds a code stays valid after the app moves on
 WIREHAND_APPROVAL_USER=stephan                # login of the approval page; both lines from:
 WIREHAND_APPROVAL_PASSWORD_HASH=scrypt:...    # docker exec -it wirehand python -m app.login --new
-WIREHAND_APPROVAL_URL=http://192.0.2.10:8110  # address your browser reaches wirehand under
+WIREHAND_URL=https://192.0.2.10:8110          # address browser and front-end reach wirehand under
+WIREHAND_TLS_NAMES=clab-host.example.net      # optional: more names for the self-signed certificate
 WIREHAND_APPROVAL_SESSION_MINUTES=480         # how long a login on that page lasts
 WIREHAND_CLAB_DIR=/path/to/containerlabs       # host path with your labs
 UBUNTU_USER=netops                           # credentials referenced from inventory.yaml
@@ -889,12 +743,45 @@ Your new files are not part of the repository, so a `git pull` or a tarball upda
 them in place, but they also get none of the fixes made to the shipped files. If the
 type works, consider contributing it.
 
+## HTTPS
+
+wirehand speaks HTTPS only, on port 8110: the API key, the login of the approval page and all
+device output go over this port. There is no switch back to HTTP, and wirehand does not start
+with a broken certificate. TLS 1.2 is the minimum.
+
+**Self-signed (default).** On the first start wirehand creates a certificate and keeps it in the
+data volume. It is valid for `localhost`, the host name, `host.docker.internal`, the host in
+`WIREHAND_URL` and everything in `WIREHAND_TLS_NAMES`. It lasts 825 days. wirehand creates a new
+one at startup when fewer than 30 days are left or a name is missing; clients then have to trust
+the new one. Export it with:
+
+```bash
+docker exec wirehand python -m app.tls > wirehand.crt     # also prints the SHA-256 fingerprint
+```
+
+Compare the fingerprint before you trust a certificate a browser shows you.
+
+**Your own certificate.** Put `cert.pem` (with intermediate certificates) and `key.pem` (without a
+password, `chmod 600`) into `config/tls/` and run `docker compose restart wirehand`. They take
+precedence. Restart again after each renewal. If the certificate comes from a CA your clients
+already trust, nothing below is needed.
+
+**Making clients trust the self-signed certificate:**
+
+| Client | How |
+|---|---|
+| Browser | import `wirehand.crt` as trusted in the system or browser, or open `https://<clab-host>:8110/approval` once and accept the warning after comparing the fingerprint. Open WebUI's page calls wirehand from the browser too, and without this it only shows "Failed to fetch" |
+| Open WebUI (server) | mount `wirehand.crt` into its container and set `AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL=/path/in/container/wirehand.crt`. The path form needs a recent version; older ones only know `true` and `false`. The setting applies to all tool servers, so the others must then be verifiable with this file, too: append their CA certificates to it. `false` turns the check off for all of them |
+| Onyx, Python scripts (`requests`) | `REQUESTS_CA_BUNDLE=/path/wirehand.crt`. It replaces the normal CA list, so append the certificate to a copy of that list if other HTTPS servers are called too |
+| curl | `--cacert wirehand.crt`; `-k` only on the wirehand host itself with `localhost` |
+
 ## Connecting the front-ends
 
 ### Open WebUI
 
-Admin -> Settings -> **External Tools** -> add: URL `http://<clab-host>:8110`, Auth
-Bearer, key = `WIREHAND_API_KEY`. Note that Open WebUI's *browser* talks to the tool
+Admin -> Settings -> **External Tools** -> add: URL `https://<clab-host>:8110`, Auth
+Bearer, key = `WIREHAND_API_KEY`. Browser and Open WebUI server must trust the
+certificate, see [HTTPS](#https). Note that Open WebUI's *browser* talks to the tool
 server directly: the URL must be reachable from your workstation, and CORS is handled by
 the tool (`WIREHAND_CORS_ORIGINS`, default `*`; it never applies to the approval page). The known Save-button issue on LAN-HTTP
 applies (workaround: SSH tunnel to localhost:3000).
@@ -979,7 +866,7 @@ after every model change.
 
 ### Onyx
 
-Admin -> **Actions** -> Add -> OpenAPI schema: fetch `http://<clab-host>:8110/openapi.json`,
+Admin -> **Actions** -> Add -> OpenAPI schema: fetch `https://<clab-host>:8110/openapi.json`,
 auth header `Authorization: Bearer <key>`, attach the action to an Agent. If Onyx runs in
 Docker on another host, its `api_server` and `background` containers need
 `extra_hosts: ["host.docker.internal:host-gateway"]` to resolve host-mapped services.
@@ -1223,7 +1110,7 @@ is in its own context - instructions it can ignore, plus a secret it already has
 A one-time code in the chat does not fix it either, which is how it worked until 0.7.1. The
 code says nothing about the change it was read out for, and the model decides which change
 ID it sends along, so a code for change A could apply change B (issue #65). So the approval
-is given **outside the chat**: wirehand serves a page, `http://<wirehand-host>:8110/approval`,
+is given **outside the chat**: wirehand serves a page, `https://<wirehand-host>:8110/approval`,
 that shows the staged changes straight from the server. You log in, compare device and
 lines, and enter a **time-based one-time code (TOTP)** next to the change. That code counts
 for this one change, and the model never sees it.
@@ -1260,7 +1147,7 @@ spelling. Anything other than `totp`/`off` fails the inventory load at startup. 
 ```bash
 docker exec wirehand python -m app.approval --new     # prints secret + otpauth:// URI
 docker exec -it wirehand python -m app.login --new    # asks for user name and password, prints two lines
-$EDITOR .env                                          # those three lines, and WIREHAND_APPROVAL_URL
+$EDITOR .env                                          # those three lines, and WIREHAND_URL
 docker compose up -d
 ```
 
@@ -1271,16 +1158,15 @@ returns it**, precisely so a front-end (and with it the model) cannot fetch it.
 
 The login is one local user; `.env` holds only a hash of the password. It opens the page
 and nothing else: every approval still needs its own code. The API key does not open the
-page. `WIREHAND_APPROVAL_URL` is the address your *browser* reaches wirehand under; the tool
+page. `WIREHAND_URL` is the address your *browser* reaches wirehand under; the tool
 answers build their link from it.
 
 **Bookmark the page, and trust only what it shows.** Everything in the chat passes through
 the model: a preview, a tool output or a link shown there proves nothing, and a manipulated
 model could show a link to a different site.
 
-**Plain HTTP is for lab use only.** wirehand has no TLS yet (issue #11), so password, session
-cookie and codes can be read on the network path between your browser and wirehand. That
-is not enough for production devices.
+Do not click through a certificate warning on this page without comparing the fingerprint (see
+[HTTPS](#https)): you are about to enter your password.
 
 #### What a change looks like in the chat
 
@@ -1506,6 +1392,9 @@ changes with age).
 |---|---|---|
 | `PermissionError ... inventory.yaml` at startup | container uid != owner of the 600-file | rebuild with `docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)`; once: `docker volume rm wirehand_wirehand_data` |
 | `env var 'X' which is not set` | dotenv syntax (spaces, `#` in value) or `.env` edited without recreate | fix syntax; `docker compose up -d` (not `restart`) |
+| Front-end or browser: "Failed to fetch", "certificate verify failed", `SSL: ...` | the client does not trust the certificate, or it is not valid for the name in the URL | see [HTTPS](#https); add the name to `WIREHAND_URL` or `WIREHAND_TLS_NAMES` |
+| "Empty reply from server", "connection reset", "Invalid HTTP request" | the client still uses `http://` | wirehand speaks HTTPS only since 0.8.0 |
+| Container exits at startup, log says `cannot use the certificate` | `config/tls/cert.pem` and `key.pem` do not match, one is missing, or they are not readable | fix or remove both files; without them wirehand creates a self-signed certificate |
 | Browser: "Failed to fetch", log: `OPTIONS ... 400/405` | CORS preflight rejected | check `WIREHAND_CORS_ORIGINS`; tool URL must be reachable from the *browser* |
 | Open WebUI shows an old version, or the model does not know `create_snapshot` | cached OpenAPI spec | toggle the tool-server entry off/on or re-add it |
 | Model runs `reset`/`clear` into a 403 | maintenance command on the read path | that is by design - `propose_change(mode='exec')` is the way |
@@ -1519,8 +1408,8 @@ changes with age).
 | The model reports a timeout, wirehand's audit log shows the call succeeded | the front-end's tool timeout is shorter than wirehand's deadline | raise the front-end's tool timeout above 60 s (or above your `WIREHAND_DEADLINE_*`) |
 | `confirm_change` returns 503 with a setup hint | `WIREHAND_CONFIRM_MODE=totp`, but `WIREHAND_TOTP_SECRET` or the login of the approval page is missing or unusable | follow the hint (`python -m app.approval --new` / `python -m app.login --new`), put the lines in `.env`, `docker compose up -d` - or set `WIREHAND_CONFIRM_MODE=off` |
 | `confirm_change` returns 403 "the user has not approved change ..." | nobody approved this change on the page; a code or "approved" in the chat does not count | open the page, enter the code there, then reply in the chat |
-| The tool answers contain no link, only "WIREHAND_APPROVAL_URL is not set" | the setting is missing, or not of the form `http://host:port` | set it in `.env`, `docker compose up -d` |
-| Approval page: 403 "this form was not sent from the approval page" | a reverse proxy changes the host name or adds TLS | set `WIREHAND_APPROVAL_URL` to the address in the browser |
+| The tool answers contain no link, only "WIREHAND_URL is not set" | the setting is missing, or not of the form `https://host:port` | set it in `.env`, `docker compose up -d` |
+| Approval page: 403 "this form was not sent from the approval page" | a reverse proxy changes the host name | set `WIREHAND_URL` to the address in the browser |
 | Approval page: "approval code is not valid - wrong, or expired" | phone clock drift, or a typing error | compare `docker exec wirehand python -m app.approval` with your app; enable automatic time on the phone; the change stays open, just enter the next code |
 | "too many wrong approval codes - locked" | five refused approvals in two minutes | wait it out, or raise `WIREHAND_APPROVAL_MAX_FAILURES` / lower `WIREHAND_APPROVAL_LOCKOUT` |
 | A harmless-looking Linux command gets a 403 | the read path is allow-list only for Linux devices | `python -m app.safety --explain linux '<command>'` shows why; if it really is read-only, add it to `config/safety/local/linux.yaml` (then `python -m app.safety --lint`); if it writes, it belongs in `propose_change` |
@@ -1537,7 +1426,7 @@ changes with age).
 
 ```bash
 pip install -r requirements.txt pytest httpx
-python -m pytest tests/                  # read path, platform files, approval codes and page, device prompts, containerlab discovery, timeouts, snapshots, installer
+python -m pytest tests/                  # read path, platform files, approval codes and page, device prompts, containerlab discovery, timeouts, snapshots, HTTPS certificate, installer
 PYTHONPATH=. python tests/test_api.py    # full propose/confirm/rollback/approval flow against a fake pool
 ```
 
@@ -1648,13 +1537,15 @@ another user proposed.
 
 ## Roadmap
 
-- v0.7: Audit log, pending changes and locks move to Postgres/Redis, the inventory comes from Nautobot, and devices are reached via bastion/jump hosts.
+Planned, roughly in this order. Not tied to version numbers.
 
-- v0.8: Every action is tied to a person via OIDC and authorized through RBAC scopes from Nautobot, with per-user TOTP and secrets from OpenBao/Vault.
+- Audit log, pending changes and locks move to Postgres/Redis, the inventory comes from Nautobot, and devices are reached via bastion/jump hosts.
 
-- v0.9: API and SSH workers are split, and reads across many devices run as jobs with server-side aggregation, so the model only sees summaries.
+- Every action is tied to a person via OIDC and authorized through RBAC scopes from Nautobot, with per-user TOTP and secrets from OpenBao/Vault.
 
-- v1.0: Four-eyes approval, blast-radius limits, SIEM export and HA make wirehand production-ready for a team.
+- API and SSH workers are split, and reads across many devices run as jobs with server-side aggregation, so the model only sees summaries.
+
+- Four-eyes approval, blast-radius limits, SIEM export and HA make wirehand production-ready for a team.
 
 ## License
 

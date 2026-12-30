@@ -1,13 +1,15 @@
 # Testing wirehand with curl (no LLM involved)
 
-Every tool is a plain HTTP endpoint. These calls are exactly what the model sends, so
+Every tool is a simple HTTPS endpoint. These calls are exactly what the model sends, so
 they are the fastest way to tell "the tool is broken" from "the model used it wrong".
 
 ## Setup
 
 ```bash
 cd ~/docker/wirehand
-export WH=http://localhost:8110                       # from another host: http://<clab-host>:8110
+export WH=https://localhost:8110                      # from another host: https://<clab-host>:8110
+docker exec wirehand python -m app.tls > wirehand.crt   # the self-signed certificate
+export CURL_CA_BUNDLE=$PWD/wirehand.crt               # curl trusts it (not needed with a public certificate)
 export KEY=$(grep WIREHAND_API_KEY .env | cut -d= -f2)
 export AUTH="Authorization: Bearer $KEY"
 ```
@@ -136,7 +138,7 @@ The response starts with the 6-character change ID, e.g.
 ## 5. confirm_change - apply the staged change
 
 Unless the device is set to `confirm: off` (or `WIREHAND_CONFIRM_MODE=off`), the change must
-first be approved in the browser: open `http://<clab-host>:8110/approval`, log in, compare
+first be approved in the browser: open `https://<clab-host>:8110/approval`, log in, compare
 device and lines, and enter the current 6-digit code next to the change. Without that the
 call is refused and the change stays staged.
 
