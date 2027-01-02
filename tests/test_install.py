@@ -12,6 +12,7 @@ import signal
 import stat
 import subprocess
 import sys
+import termios
 import time
 from pathlib import Path
 
@@ -54,6 +55,16 @@ with open(os.environ["STUB_LOG"], "a") as f:
     f.write("curl " + " ".join(sys.argv[1:]) + " <<< " + header + "\n")
 print('{"status":"ok"}' if url.endswith("/health") else "NAME PLATFORM")
 '''
+
+
+def wait_for_echo_off(fd, end):
+    """Waits until the terminal behind the pty master fd no longer echoes input.
+    Returns False if that has not happened by the time end."""
+    while termios.tcgetattr(fd)[3] & termios.ECHO:     # [3]: local modes
+        if time.time() > end:
+            return False
+        time.sleep(0.001)
+    return True
 
 
 @pytest.fixture
@@ -131,6 +142,11 @@ class Setup:
                 out += data.decode(errors="replace")
                 while dialog and (pos := out.find(dialog[0][0], seen)) >= 0:
                     seen = pos + len(dialog[0][0])
+                    # The installer prints the question before 'read -s' turns the echo
+                    # off. An answer typed in between would show up in the output.
+                    if "(hidden)" in out[pos:].split("\n")[0] and not wait_for_echo_off(fd, end):
+                        os.kill(pid, signal.SIGKILL)
+                        pytest.fail(f"input is not hidden at {dialog[0][0]!r}:\n{out}")
                     os.write(fd, dialog.pop(0)[1].encode() + b"\n")
         finally:
             code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
