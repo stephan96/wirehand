@@ -54,6 +54,7 @@ def test_vrp_gets_mmi_mode_on_session_open():
 # The rest needs netmiko (app.transport imports it). Skipped where it is absent,
 # so the dependency-free part of the suite still runs.
 try:
+    from app import transport
     from app.transport import MAX_PROMPT_ANSWERS, Pool
     HAVE_NETMIKO = True
 except ImportError:                      # pragma: no cover
@@ -143,7 +144,10 @@ class _Ios:
 
 
 def _send(monkeypatch, chunks, prompts, cmd="clear counters"):
-    transport = pytest.importorskip("app.transport")
+    if not HAVE_NETMIKO:
+        pytest.skip("needs netmiko")
+    # Patch the module Pool came from: other test files reload app.*, so importing
+    # app.transport here could return a second copy that Pool does not use.
     monkeypatch.setattr(transport, "QUESTION_QUIET", 0.02)
     conn = ReadingConn(chunks)
     out = Pool.__new__(Pool)._send(conn, _Ios(), cmd, 5, prompts)
